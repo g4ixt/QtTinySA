@@ -16,9 +16,14 @@ import sys
 import logging
 import numpy as np
 from PySide6.QtCore import QObject
+from PySide6.QtWidgets import QButtonGroup, QDialog
 
+FREQ_UNIT = {'Hz':1, 'kHz':1e3, 'MHz':1e6, 'GHz':1e9}
 
 class Calc():
+    
+    # specification for waterfall, 3D graph and spectrum graph fixed pixel width
+    graph_points = 1024
 
     @staticmethod
     def precision(frequencies, spotF):  # sets the marker indicated frequency precision
@@ -29,7 +34,7 @@ class Calc():
             if spotF < 1000:
                 decimal = 0
             else:
-                decimal = np.clip(int(np.log10(spotF)) - int(np.log10(HzPp)), 0, 6)  # number of decicimals
+                decimal = np.clip(int(np.log10(spotF)) - int(np.log10(HzPp)), 0, 6)  # number of decimals
                 logging.debug(f'fPrecision: pF = {HzPp} dp = {decimal}')
         else:
             decimal = 6
@@ -96,99 +101,90 @@ class Calc():
                 return A
             else:
                 return 21.0
-    
-    # @staticmethod()
-    # def compute_power(fft, fft_size):
-    #     # 20*log10 is correct here, because soapy_receiver sends the magnitude, not the squared magnitude
-    #     power = 20 * np.log10(fft / fft_size + 1e-20)  # +1e-20 gives -400dBm if fft values are zero
-    #     return power.astype(np.float32)
+
+
+# N = 16384       # Number of FFT samples
+# beta = 8.6      # Kaiser window parameter
+# fs = 1e6        # Sample rate in Hz
+
+# # Generate Kaiser window using NumPy
+# w = np.kaiser(N, beta)
+
+# # Calculate equivalent noise bandwidth
+# enbw_bins = N * np.sum(w**2) / np.sum(w)**2
+# enbw_hz = enbw_bins * fs / N
+
+# # Correction to convert noise power to noise density in dB/Hz
+# correction_db = 10 * np.log10(enbw_hz)
 
 
     @staticmethod
-    def resample_spectrum(freq, levl, is_dBm=True):
-        GUI_DISPLAY_COLUMNS = 1024
+    def resample_spectrum(freq, levl):
         """
         Resamples 'freq' (Hz) and 'levl' to exact 1,024-element arrays.
         
         Parameters:
         - freq: 1D NumPy array of frequencies in Hz.
         - levl: 1D NumPy array of levels (in dBm if is_dBm=True, or linear power if is_dBm=False).
-        - is_dBm: Set True for tinySA (converts to linear mW before interpolating).
-                  Set False for raw SDR FFT linear power (converts to dB at the end).
                   
-        For SDR (pyFFTW): Pass raw linear squared magnitudes (np.abs(fft_shifted) ** 2) with is_dBm=False.
-        It skips all linear conversions, max-pools the raw FFT power directly, tracks the exact peak frequency bins,
-        and converts only the final 1,024 points to dB at the very end.
+        For SDR (pyFFTW): Pass raw linear squared magnitudes (np.abs(fft_shifted) ** 2)
                   
         Returns:
         - out_freq: 1,024-element array of peak-aligned frequencies (Hz).
-        - out_levl: 1,024-element array of levels in dBm.
+        - out_levl: 1,024-element array of levels as linear Power
         """
         num_points = len(levl)
     
         # Convert tinySA dBm to linear power (mW) if interpolating is needed
-        # (Skip conversion if num_points is already an exact multiple of 1024)
-        needs_interp = (num_points < GUI_DISPLAY_COLUMNS) or (num_points % GUI_DISPLAY_COLUMNS != 0)
-        
-        if is_dBm and needs_interp:
-            linear_levl = 10.0 ** (levl / 10.0)
-        else:
-            linear_levl = levl
+        # (Skip conversion if num_points is already an exact multiple of Calc.graph_points)
+        needs_interp = (num_points < Calc.graph_points) or (num_points % Calc.graph_points != 0)
     
         # Exact Match of 1,024 points
-        if num_points == GUI_DISPLAY_COLUMNS:
+        if num_points == Calc.graph_points:
             out_freq = freq
-            out_linear = linear_levl
+            out_linear = levl
     
         # Upsample if < 1,024 points, e.g., 450 tinySA points.  [should we prevent SDR FFT < 1024 to avoid upsampling?]
-        elif num_points < GUI_DISPLAY_COLUMNS:
+        elif num_points < Calc.graph_points:
             old_x = np.linspace(0, 1, num_points)
-            new_x = np.linspace(0, 1, GUI_DISPLAY_COLUMNS)
+            new_x = np.linspace(0, 1, Calc.graph_points)
             
             out_freq = np.interp(new_x, old_x, freq)
-            out_linear = np.interp(new_x, old_x, linear_levl)
+            out_linear = np.interp(new_x, old_x, levl)
     
         # Downsample if > 1,024 points
         else:
             # If size is an exact Power-of-2 multiple (e.g., 16,384 SDR points)
-            if num_points % GUI_DISPLAY_COLUMNS == 0:
+            if num_points % Calc.graph_points == 0:
                 work_freq = freq
-                work_levl = linear_levl
-                factor = num_points // GUI_DISPLAY_COLUMNS
+                work_levl = levl
+                factor = num_points // Calc.graph_points
     
             # If size is an odd point count (e.g., 1,521 tinySA points)
             # Stretch in linear power to the next multiple of 1,024 (e.g., 2,048) before downsampling
             else:
-                factor = int(np.ceil(num_points / GUI_DISPLAY_COLUMNS))
-                aligned_size = factor * GUI_DISPLAY_COLUMNS
+                factor = int(np.ceil(num_points / Calc.graph_points))
+                aligned_size = factor * Calc.graph_points
                 
                 old_x = np.linspace(0, 1, num_points)
                 aligned_x = np.linspace(0, 1, aligned_size)
                 
                 work_freq = np.interp(aligned_x, old_x, freq)
-                work_levl = np.interp(aligned_x, old_x, linear_levl)
+                work_levl = np.interp(aligned_x, old_x, levl)
     
             # Reshape into (1024, factor) blocks and extract peaks
-            levl_matrix = work_levl.reshape(GUI_DISPLAY_COLUMNS, factor)
+            levl_matrix = work_levl.reshape(Calc.graph_points, factor)
             out_linear = levl_matrix.max(axis=1)
     
             # Find the exact column index of each peak within its block to identify freqs of peaks
             local_peak_idx = levl_matrix.argmax(axis=1)
-            flat_peak_idx = (np.arange(GUI_DISPLAY_COLUMNS) * factor) + local_peak_idx
+            flat_peak_idx = (np.arange(Calc.graph_points) * factor) + local_peak_idx
             out_freq = work_freq[flat_peak_idx]
     
-        # Convert back to dBm if it started that way
-        if is_dBm and not needs_interp:
-            # Already in dBm and never converted to linear
-            out_levl = out_linear
-        elif is_dBm:
-            # Convert linear power back to dB / dBm safely (avoiding log10(0))
-            out_levl = 10.0 * np.log10(np.maximum(out_linear, 1e-20))
-        else:
-            out_levl = out_linear
+        out_levl = out_linear.astype(np.float32)
+        out_freq = np.round(out_freq).astype(np.int64)  # important.  freq arrays must be int64 everywhere
     
         return out_freq, out_levl
-
 
 class FakePortInfo():
     """Mimics serial.tools.list_ports_common.ListPortInfo using values supplied.  This code is from Claude ai"""
@@ -227,3 +223,102 @@ def resource_path(filename: str) -> str:
     else:
         base = os.path.dirname(os.path.abspath(__file__))
     return os.path.join(base, filename)
+
+
+class Keypad:
+    def __init__(self, dialog, one_button: bool = False):
+        self.dialog = dialog
+        self.one_button = one_button
+        self.num_text = ''
+        self.display_text = ''
+        self.freq_hz: int | None = None
+
+         # Find button groups in the ui
+        self.numb_group = self.dialog.ui.findChild(QButtonGroup, "numberGroup")
+        self.ctrl_group = self.dialog.ui.findChild(QButtonGroup, "controlGroup")
+        self.unit_group = self.dialog.ui.findChild(QButtonGroup, "unitGroup")
+
+        # connect the button group signals
+        self.numb_group.buttonClicked.connect(self._number_pressed)
+        self.ctrl_group.buttonClicked.connect(self._control_pressed)
+        self.unit_group.buttonClicked.connect(self._unit_pressed)
+
+    def get_value(self, one_button: bool = None) -> tuple[str, int] | None:
+        """
+        Opens the keypad modally and returns (formatted_text, value_in_hz).
+        Returns None if cancelled or closed.
+        """
+        # if one_button is not None:
+        #     self.one_button = one_button
+        self._reset_state()
+        if self.dialog.ui.exec() == QDialog.DialogCode.Accepted and self.freq_hz is not None:
+            return (self.display_text, self.freq_hz)
+        return None
+
+    def _reset_state(self):
+        self.num_text = ''
+        self.display_text = ''
+        self.freq_hz = None
+        self.dialog.ui.frequency.setText('')
+        self._set_inputs_enabled(True)
+        
+    def _number_pressed(self, button: QPushButton):
+        numb = button.text()
+        if numb == '<':
+            self.num_text = self.num_text[:-1]
+        elif self._is_valid_num(self.num_text + numb):
+            self.num_text += numb
+
+        if self.one_button and len(self.num_text) > 0:
+            for btn in self.numb_group.buttons():
+                btn.setEnabled(False)
+
+        self.display_text = self.num_text
+        self.dialog.ui.frequency.setText(self.display_text)
+
+    def _unit_pressed(self, button: QPushButton):
+        unit = button.text()
+        if len(self.num_text) > 0 and self.num_text != '.':
+            self._set_inputs_enabled(False)
+
+            if unit == 'Hz':
+                whole_num = self.num_text.partition('.')[0] or '0'
+                self.freq_hz = int(whole_num)
+                self.display_text = f"{whole_num} Hz"
+            else:
+                self.freq_hz = int(round(float(self.num_text) * FREQ_UNIT[unit]))
+                self.display_text = f"{self.num_text} {unit}"
+
+            self.dialog.ui.frequency.setText(self.display_text)
+
+    def _control_pressed(self, button: QPushButton):
+        ctrl = button.text()
+
+        if ctrl == 'Clear':
+            self._reset_state()
+        elif ctrl == 'Enter':
+            if self.num_text and self.num_text != '.':
+                if self.freq_hz is None:
+                    clean_num = self.num_text.partition('.')[0] or '0'
+                    self.freq_hz = int(clean_num)
+                    self.display_text = f"{clean_num} Hz" if not self.one_button else clean_num
+
+                self.dialog.ui.accept()
+            else:
+                self._reset_state()
+
+    def _set_inputs_enabled(self, enabled: bool):
+        for btn in self.numb_group.buttons():
+            btn.setEnabled(enabled)
+        for btn in self.unit_group.buttons():
+            btn.setEnabled(enabled)
+
+    @staticmethod
+    def _is_valid_num(numb_text: str) -> bool:
+        if numb_text == '.':
+            return True
+        try:
+            float(numb_text)
+            return True
+        except ValueError:
+            return False

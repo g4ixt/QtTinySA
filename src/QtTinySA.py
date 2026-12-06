@@ -36,7 +36,7 @@ from platform import system
 from PySide6 import QtCore
 from PySide6 import QtWidgets
 from PySide6.QtUiTools import QUiLoader
-from PySide6.QtCore import QFile, Slot, QSignalBlocker
+from PySide6.QtCore import QFile, Slot, QSignalBlocker, QThreadPool
 from PySide6.QtWidgets import QMessageBox, QDataWidgetMapper, QFileDialog, QApplication
 from PySide6.QtWidgets import QTableWidgetItem, QInputDialog, QLineEdit
 from PySide6.QtWidgets import QWidget, QSpinBox, QDoubleSpinBox, QComboBox, QCheckBox, QRadioButton, QSlider
@@ -54,7 +54,7 @@ from io import BytesIO
 from modules.exporters import WWBExporter, WSMExporter
 from modules.graphs import SurfaceGraph, PhaseNoiseGraph, SpectrumGraph, PolarGraph
 from modules.devices import USBdevice, Worker, WorkerSignals
-from modules.utility import resource_path, Calc
+from modules.utility import resource_path, Calc, Keypad
 
 # Defaults to non local configuration/data dirs - needed for packaging
 if system() == "Linux":
@@ -64,7 +64,9 @@ if system() == "Linux":
 # force Qt to use OpenGL rather than DirectX for Windows OS
 # QtCore.QCoreApplication.setAttribute(QtCore.Qt.ApplicationAttribute.AA_UseDesktopOpenGL)
 
-threadpool = QtCore.QThreadPool()
+threadpool = QThreadPool()
+threadpool.setMaxThreadCount(max(threadpool.maxThreadCount(), 12))
+
 basedir = os.path.dirname(__file__)
 
 # classes ##############################################################################
@@ -91,7 +93,7 @@ class ApplicationController(QtCore.QObject):
         super().__init__()
 
         self.app = app
-        self._DB_VERSION = 211
+        self._DB_VERSION = 212
 
         self._create_ui()
         self._create_dialogs()
@@ -114,7 +116,7 @@ class ApplicationController(QtCore.QObject):
     def _create_ui(self):
         loader = CustomLoader()
         self.ui = loader.load(
-            resource_path("spectrum.ui"), None)
+            resource_path("spectrum_new.ui"), None)
         self.ui.actionQuit_2.triggered.connect(self.app.instance().quit)
 
     def _create_dialogs(self):
@@ -165,7 +167,7 @@ class ApplicationController(QtCore.QObject):
         # the spur combobox is not bound to a model so is populated directly in the controller
     
         # populate the rbw combobox
-        self.ui.rbw_box.setModel(self.data.rbwtext.tm)
+        # self.ui.rbw_box.setModel(self.data.rbwtext.tm)
     
         # populate the trace comboboxes
         self.ui.t1_type.setModel(self.data.tracetext.tm)
@@ -289,7 +291,8 @@ class ApplicationController(QtCore.QObject):
         self.ui.graphWidget.setYRange(-112, -20)
         self.ui.graphWidget.setDefaultPadding(padding=0.015) # was 0.005
         self.ui.graphWidget.showGrid(x=True, y=True)
-        self.ui.graphWidget.setLabel('bottom', '', units='Hz')
+        self.ui.graphWidget.setLabel('bottom', 'Frequency', units='Hz')
+        self.ui.graphWidget.setLabel('left', 'Signal level', units='dBm')
 
         # # pyqtgraph settings for the waterfall and histogram display
         # self.ui.waterfall.setDefaultPadding(padding=0.005)
@@ -343,6 +346,15 @@ class ApplicationController(QtCore.QObject):
 
         # fixed markers clicked actions
         self.ui.addFix.clicked.connect(self.add_fixed)
+
+        # # Touch number pads
+        self.freq_keypad = Keypad(self.dialogs.num_pad)
+        self.rbw_keypad = Keypad(self.dialogs.rbw_pad, one_button=True)
+        self.ui.start_btn.clicked.connect(self._startF_clicked)
+        self.ui.centre_btn.clicked.connect(self._centreF_clicked)
+        self.ui.span_btn.clicked.connect(self._spanF_clicked)
+        self.ui.stop_btn.clicked.connect(self._stopF_clicked)
+        self.ui.rbw_btn.clicked.connect(self._rbw_clicked)
 
         # settings
         self.dialogs.settings.ui.set_folder.clicked.connect(self.set_folder)
@@ -452,7 +464,45 @@ class ApplicationController(QtCore.QObject):
                 break
     
         self.analyser.set_mixer_highlighting()  # do we need this here?
-       
+
+    def _startF_clicked(self):
+        freq_val = self.freq_keypad.get_value()
+        if freq_val is not None:
+            text, number = freq_val
+            self.ui.start_freq.setValue(number / 1e6)
+            self.ui.start_freq.editingFinished.emit()
+    
+    def _centreF_clicked(self):
+        freq_val = self.freq_keypad.get_value()
+        if freq_val is not None:
+            text, number = freq_val
+            self.ui.centre_freq.setValue(number / 1e6)
+            self.ui.centre_freq.editingFinished.emit()    
+    
+    def _spanF_clicked(self):
+        freq_val = self.freq_keypad.get_value()
+        if freq_val is not None:
+            text, number = freq_val
+            self.ui.span_freq.setValue(number / 1e6)
+            self.ui.span_freq.editingFinished.emit()
+    
+    def _stopF_clicked(self):
+        freq_val = self.freq_keypad.get_value()
+        if freq_val is not None:
+            text, number = freq_val
+            self.ui.stop_freq.setValue(number / 1e6)
+            self.ui.stop_freq.editingFinished.emit()
+    
+    def _rbw_clicked(self):
+        freq_val = self.rbw_keypad.get_value()
+        if freq_val is not None:
+            text, number = freq_val
+            logging.info(f'rbw {freq_val}')
+            self.ui.rbw_value.setText(text)
+            self.analyser.rbw = number
+            self.analyser.rbwChanged()
+
+    
     def import_data(self, model):
         file_name = QFileDialog.getOpenFileName(caption="Open File", filter="Comma Separated Values (*.csv)")[0]
     
@@ -725,7 +775,8 @@ class Dialogs:
         self.file_browse = CustomDialogue(resource_path("filebrowse.ui"))
         self.offset = CustomDialogue(resource_path("offset.ui"))
         self.sdr_settings = CustomDialogue(resource_path("sdr.ui"))
-
+        self.num_pad = CustomDialogue(resource_path("touch_numpad_dialog.ui"))
+        self.rbw_pad = CustomDialogue(resource_path("touch_rbw_dialog.ui"))
 
 class Database:
     """Locate, open, validate and close the application's SQLite database."""
@@ -1107,6 +1158,7 @@ class Analyser(QtCore.QObject):
         self.correction_devices = []
         self.depth = 50
         self.points = 101
+        self.rbw = 10000
 
         self.wf_data = np.ndarray(2)
 
@@ -1218,6 +1270,20 @@ class Analyser(QtCore.QObject):
             
         # hide the playback time slider
         self.ui.vortex.hide()
+        
+        # # # Touch number pads
+        # self.freq_keypad = Keypad(self.dialogs.num_pad)
+        # self.ui.start_btn.clicked.connect(self._startF_clicked)
+        # self.ui.centre_btn.clicked.connect(self._centreF_clicked)
+        # self.ui.span_btn.clicked.connect(self._spanF_clicked)
+        # self.ui.stop_btn.clicked.connect(self._stopF_clicked)
+        
+    # def _startF_clicked(self):
+    #     freq_val = self.freq_keypad.get_value()
+    #     if freq_val is not None:
+    #         text, number = freq_val
+    #         self.ui.start_freq.setValue(number / 1e6)
+    #         self.ui.start_freq.editingFinished.emit()
 
     def setting_change(self):
         # update the database field values
@@ -1271,7 +1337,7 @@ class Analyser(QtCore.QObject):
         split = self.ui.split_scan.isChecked()
         maxF = self.dialogs.settings.ui.maxFreqBox.value() * 1e6
         interval = self.dialogs.settings.ui.intervalBox.value()
-        rbw = self.setRBW()
+        # rbw = self.setRBW()
         rbw_auto = self.ui.rbw_auto.isChecked()
         attn = self.attn()
         lna = self.lna()
@@ -1282,7 +1348,8 @@ class Analyser(QtCore.QObject):
             return
         
         sdr_settings = self.parent().ui_fields_to_dict()
-        self.hardware.controls(rbw, rbw_auto, attn, lna, spur, sdr_settings)
+        # self.hardware.controls(rbw, rbw_auto, attn, lna, spur, sdr_settings)
+        self.hardware.controls(self.rbw, rbw_auto, attn, lna, spur, sdr_settings)
 
         # For LNB / transverter mode, modify startF and stopF to suit LO freq
         if self.data.bandstype.freq != 0:
@@ -1293,7 +1360,8 @@ class Analyser(QtCore.QObject):
         self.set_arrays()
 
         # start device(s) scanning
-        self.hardware.start(self.spectra, rbw, rbw_auto, self.depth, maxF, interval, split, sdr_settings, loop=True)
+        # self.hardware.start(self.spectra, rbw, rbw_auto, self.depth, maxF, interval, split, sdr_settings, loop=True)
+        self.hardware.start(self.spectra, self.rbw, rbw_auto, self.depth, maxF, interval, split, sdr_settings, loop=True)
         self.parent()._set_scan_button('Stop Scan')
 
     def set_gui_colours(self):
@@ -1309,9 +1377,9 @@ class Analyser(QtCore.QObject):
         self.depth = self.ui.memBox.value()
         for indx, spectrum in enumerate(self.spectra):
             time_points = self.dialogs.fading.ui.timePoints.value()
-            spectrum.monitor_data = np.full((int(time_points), 2), None, dtype=np.float32)
+            spectrum.monitor_data = np.full((int(time_points), 2), None, dtype=np.float64)  # must be float64 for time
             # self.wf_data = np.full((self.depth, self.points), None, dtype=np.float32)
-            self.wf_data = np.full((self.depth, 1024), None, dtype=np.float32)
+            self.wf_data = np.full((self.depth, Calc.graph_points), None, dtype=np.float32)
 
     def lna(self):
         if self.ui.lna_box.isChecked():
@@ -1407,7 +1475,8 @@ class Analyser(QtCore.QObject):
             maskFreq = self.dialogs.settings.ui.rbw_x.value() * rbw * 1e3  # Hz
         else:
             # manual rbw setting
-            maskFreq = self.dialogs.settings.ui.rbw_x.value() * float(self.ui.rbw_box.currentText()) * 1e3  # Hz
+            # maskFreq = self.dialogs.settings.ui.rbw_x.value() * float(self.ui.rbw_box.currentText()) * 1e3  # Hz
+            maskFreq = self.dialogs.settings.ui.rbw_x.value() * self.rbw  # Hz
             logging.debug(f'manual rbw masking factor = {maskFreq/1e3}kHz')
         return maskFreq
 
@@ -1420,7 +1489,7 @@ class Analyser(QtCore.QObject):
             # self.ui.rbw_box.setEnabled(True)
             self.ui.points_auto.setEnabled(True)
         self.setting_change()
-        self.setRBW()
+        # self.setRBW()
 
     # def setRBW(self):
     #     if self.ui.rbw_auto.isChecked():
@@ -1429,15 +1498,24 @@ class Analyser(QtCore.QObject):
     #         rbw = float(self.ui.rbw_box.currentText())  # ui values are discrete ones in kHz
     #     return rbw
 
-    def setRBW(self):
-        rbw = float(self.ui.rbw_box.currentText())  # ui values are discrete ones in kHz
-        return rbw
+    # def setRBW(self):
+    #     rbw = float(self.ui.rbw_box.currentText())  # ui values are discrete ones in kHz
+    #     return rbw
 
     def setPoints(self):
         if self.ui.points_auto.isChecked():
-            rbw = float(self.ui.rbw_box.currentText())
-            self.points = self.dialogs.settings.ui.rbw_x.value() * int((self.ui.span_freq.value()*1000)/(rbw))  # RBW multiplier * freq kHz
-            self.points = np.clip(self.points, self.dialogs.settings.ui.minPoints.value(), self.dialogs.settings.ui.maxPoints.value())  # limit points
+            # rbw = float(self.ui.rbw_box.currentText())
+            rbw_multiplier = self.dialogs.settings.ui.rbw_x.value()
+            points_for_span = int((self.ui.span_freq.value()*1000)/(self.rbw))
+            points = points_for_span * rbw_multiplier
+            
+            # Round up to nearest power of 2, or keep existing value if already a power of 2
+            self.points = 1 << (int(points) - 1).bit_length()
+            
+            # clip to 1024 or value based on settings maximum
+            max_points = 1 << (int(self.dialogs.settings.ui.maxPoints.value()) - 1).bit_length()
+            self.points = np.clip(self.points, 1024, max_points)
+            
             with QSignalBlocker(self.ui.points_box):
                 self.ui.points_box.setValue(self.points)
         else:
@@ -1464,122 +1542,6 @@ class Analyser(QtCore.QObject):
         if restart:
             self.scan()
 
-    # def updateGUI(self, route, freq, levl, maxl, minl, buffer, ser_num, dev_id, identifier, split, sweep_end):
-    #     ''''updates all the traces in the route in one call'''
-
-    #     lo_freq = self.data.bandstype.freq
-    #     if lo_freq !=0 and lo_freq < self.ui.start_freq.value() * 1e6:
-    #         freq[:] = freq + lo_freq
-    #     elif lo_freq !=0 and lo_freq > self.ui.start_freq.value() * 1e6:
-    #         freq[:] = lo_freq - freq
-        
-    #     # reverse the arrays if in LNB/Mixer mode when LO is above measured freq. Re-use existing memory space [:]
-    #     if lo_freq > self.ui.start_freq.value() * 1e6:
-    #         freq[:] = freq[::-1]
-    #         levl[:] = levl[::-1]
-    #         maxl[:] = maxl[::-1]
-    #         minl[:] = minl[::-1]
-    #         logging.debug('invert freq axis')
-    #         self.timespectrum.surface.axisX().setReversed(True)
-    #     else:
-    #         self.timespectrum.surface.axisX().setReversed(False)
-
-    #     # check for zero span and change the spectrum graph x-axis if so
-    #     try:
-    #         if freq[0] == freq[-1]:
-    #             self.ui.graphWidget.setLabel('bottom', 'Time')
-    #             freq = np.arange(1, len(freq) + 1, dtype=int)
-    #             self.ui.graphWidget.setXRange(freq[0], freq[-1])
-    #         else:
-    #             self.ui.graphWidget.setLabel('bottom', units='Hz')
-    #     except IndexError:
-    #         logging.info('Info: updateGUI ignored an index error')
-    #         return
-
-    #     # update the waterfall data array
-    #     wf_auto = self.ui.waterfall_auto.isChecked()
-    #     buffer_cols = np.shape(buffer)[1]
-    #     if split:
-    #         # the sweep was split in frequency across devices
-    #         slice_start = 0
-    #         if dev_id > 0:
-    #             for i in range(dev_id):
-    #                 slice_start = slice_start + self.spectra[i].points
-    #         slice_end = slice_start + buffer_cols
-    #         self.wf_data[:, slice_start:slice_end] = buffer
-    #     else:
-    #         self.wf_data = buffer
-    #     # self.ui.waterfall.setXRange(0, np.size(self.wf_data, axis=1))
-
-    #     # update the average values
-    #     if ~np.isnan(buffer[0, :]).any():
-    #         # convert buffer to linear power and average
-    #         lin_power = 10 ** (buffer /10)
-    #         lin_avg = np.nanmean(lin_power[0:self.ui.avgBox.value(), :], axis=0) # nanmean stops "mean of empty slice"
-    #         # convert back to dB
-    #         avg = 10 * np.log10(lin_avg + 1e-15) # 1e-15 offset prevents log10(0) runtime warnings
-    #     else:
-    #         avg = levl
-        
-    #     for spectrum in route:
-    #         # update 2D waterfall display if visible and if there is data
-    #         if sweep_end and ~np.all(np.isnan(self.wf_data)):
-    #             spectrum.waterfall.setImage(self.wf_data, autoLevels=wf_auto)
-            
-    #         # update the 3D surface graph "time spectrum"
-    #         if sweep_end and self.ui.waterfall_size.value() > 0:
-    #             if ~np.isnan(self.wf_data[0, :]).any():
-    #                 wf_levels = spectrum.waterfall.getLevels()
-    #                 self.timespectrum.set_dynamic_range(wf_levels)
-    #                 self.timespectrum.updater.updateTimeSpectrum(freq, self.wf_data)
-                     
-    #         # update the normal spectrum traces, according to trace type
-    #         gui_boxes = {0: self.ui.t1_type, 1: self.ui.t2_type, 2: self.ui.t3_type, 3: self.ui.t4_type}
-    #         trace_type = gui_boxes.get(self.spectra.index(spectrum)).currentText()
-    #         data = {'Normal': levl, 'Average': avg, 'Max': maxl, 'Min': minl, 'Freeze': levl}
-    #         if trace_type != 'Freeze':
-    #             spectrum.updateTrace(freq, data.get(trace_type))
-    #         logging.debug(f'updating {self.spectra.index(spectrum)}')
-
-    #         spectrum.identifier.setText(identifier)
-
-    #         # update the markers
-    #         maskFreq = self.rbwMask(freq[0], freq[-1])
-    #         limits = (maskFreq,
-    #                   self.limits.highF.line.value(),
-    #                   self.limits.lowF.line.value(),
-    #                   self.limits.threshold.line.value())
-            
-    #         for trace in spectrum.mkr_list:
-    #             trace.mkr_update(limits, spectrum.trace.is_visible)
-
-    #         if sweep_end:
-    #             spectrum.count += 1
-    #             timeNow = time.time()
-
-    #             # update the signal level monitor graph. identifier is a string unless a recorded file is playing
-    #             if isinstance(identifier, float):
-    #                 spectrum.update_monitor(freq, identifier)
-    #             else:
-    #                 spectrum.update_monitor(freq, timeNow)
-
-    #             # update phase noise and pattern graphs (which use trace 1 only)
-    #             if spectrum == self.s0:
-    #                 m0_index = np.argmin(np.abs(freq - (spectrum.trace.m0.line.value())))  # marker 1 index
-    #                 if self.dialogs.phasenoise.ui.isVisible() and not self.ui.rbw_auto.isChecked():
-    #                     self.phaseNoise.update(m0_index, freq, levl, float(self.ui.rbw_box.currentText()))
-    #                 if self.dialogs.pattern.ui.isVisible():
-    #                     self.polar.update_plot(self.dialogs.pattern.ui, m0_index, levl)
-
-    #         # save sweep data to file if enabled and the waterfall data array is full
-            
-    #             # saving to file can probably be deleted now that we have the recorder
-            
-    #         if spectrum.count == self.depth:
-    #             if self.dialogs.settings.ui.saveSweep.isChecked():
-    #                 self.save_data(freq, self.wf_data, ser_num)
-    #             spectrum.count = 0  # resets the counter only for the traces being updated by this route
-
     def updateGUI(self, route, freq, levl, maxl, minl, buffer, ser_num, dev_id, identifier, split, sweep_end):
         ''''updates all the traces in the route in one call'''
 
@@ -1604,7 +1566,7 @@ class Analyser(QtCore.QObject):
         try:
             if freq[0] == freq[-1]:
                 self.ui.graphWidget.setLabel('bottom', 'Time')
-                freq = np.arange(1, len(freq) + 1, dtype=int)
+                freq = np.arange(1, len(freq) + 1, dtype=np.int64)
                 self.ui.graphWidget.setXRange(freq[0], freq[-1])
             else:
                 self.ui.graphWidget.setLabel('bottom', units='Hz')
@@ -1673,7 +1635,7 @@ class Analyser(QtCore.QObject):
                 spectrum.count += 1
                 timeNow = time.time()
 
-                # update the signal level monitor graph. identifier is a string unless a recorded file is playing
+                # update the signal level monitor graph; "identifier" is a string unless a recorded file is playing
                 if isinstance(identifier, float):
                     spectrum.update_monitor(freq, identifier)
                 else:
@@ -1683,7 +1645,14 @@ class Analyser(QtCore.QObject):
                 if spectrum == self.s0:
                     m0_index = np.argmin(np.abs(freq - (spectrum.trace.m0.line.value())))  # marker 1 index
                     if self.dialogs.phasenoise.ui.isVisible() and not self.ui.rbw_auto.isChecked():
-                        self.phaseNoise.update(m0_index, freq, levl, float(self.ui.rbw_box.currentText()))
+                        # rbw = float(self.ui.rbw_box.currentText())
+                        min_sb = self.dialogs.phasenoise.ui.minimum.isChecked()
+                        if self.dialogs.phasenoise.ui.average.isChecked():
+                            # self.phaseNoise.update(m0_index, freq, avg, rbw, min_sb)
+                            self.phaseNoise.update(m0_index, freq, avg, self.rbw, min_sb)
+                        else:
+                            # self.phaseNoise.update(m0_index, freq, levl, rbw, min_sb)
+                            self.phaseNoise.update(m0_index, freq, levl, self.rbw, min_sb)
                     if self.dialogs.pattern.ui.isVisible():
                         self.polar.update_plot(self.dialogs.pattern.ui, m0_index, levl)
 
@@ -1693,7 +1662,7 @@ class Analyser(QtCore.QObject):
             
             if spectrum.count == self.depth:
                 if self.dialogs.settings.ui.saveSweep.isChecked():
-                    self.save_data(freq, self.wf_data, ser_num)
+                    self.save_data(freq.copy(), self.wf_data.copy(), ser_num)
                 spectrum.count = 0  # resets the counter only for the traces being updated by this route
 
     def set_dev_combo(self, ui_name, dev_names):
@@ -1756,8 +1725,6 @@ class Analyser(QtCore.QObject):
     def span_zoomed(self, view_box, x_range):
         self.span_min_f = int(x_range[0])
         self.span_max_f = int(x_range[1])
-        with QSignalBlocker(view_box):
-            self.setGraphFreq(self.span_min_f, self.span_max_f)
 
     def sweep_as_zoomed(self):
         '''set the sweep parameters to the current visible span'''
@@ -1928,7 +1895,7 @@ class Analyser(QtCore.QObject):
         self.depth = self.ui.memBox.value()
         time_points = self.dialogs.fading.ui.timePoints.value()
         for spectrum in self.spectra:
-            spectrum.monitor_data = np.full((int(time_points), 2), None, dtype=np.float32)
+            spectrum.monitor_data = np.full((int(time_points), 2), None, dtype=np.float64)
 
         # set the waterfall array size as the sum of the number of columns in all the loaded files
         points = []
@@ -1964,7 +1931,8 @@ class Analyser(QtCore.QObject):
         sn_txt = str(ser_num)
         save_time = time.strftime('%Y-%m-%d-%H%M%S')
         folder = self.dialogs.settings.ui.save_folder.text()
-        file_name = str(save_time + '_RBW' + self.ui.rbw_box.currentText() + '_' + sn_txt + '.CSV')
+        # file_name = str(save_time + '_RBW' + self.ui.rbw_box.currentText() + '_' + sn_txt + '.CSV')
+        file_name = str(save_time + '_RBW' + str(self.rbw / 1e3) + '_' + sn_txt + '.CSV')
         file_name = os.path.join(folder, file_name)
         saver = Worker(save_sweep, file_name, frequencies, data_arr)
         threadpool.start(saver)  # workers are deleted when thread ends
@@ -2091,8 +2059,8 @@ class Analyser(QtCore.QObject):
         self.ui.setToMkr.clicked.connect(self.setToMarker)
     
         self.ui.rbw_auto.clicked.connect(self.rbwChanged)
-        self.ui.rbw_box.currentIndexChanged.connect(self.rbwChanged)
-        self.ui.points_auto.stateChanged.connect(self.points_changed)
+        # self.ui.rbw_box.currentIndexChanged.connect(self.rbwChanged)
+        self.ui.points_auto.clicked.connect(self.points_changed)
         self.ui.points_box.editingFinished.connect(self.points_changed)
     
         # self.ui.sampleRepeat.valueChanged.connect(self.sampleRep)
@@ -2466,7 +2434,7 @@ def main():
     if not app:
         app = QApplication([])
     app.setApplicationName('QtTinySA')
-    app.setApplicationVersion(' v2.1._19_11')
+    app.setApplicationVersion(' v2.1._06_12')
     logging.info(f'{app.applicationName()} {app.applicationVersion()}')
 
     # pyqtgraph custom exporters

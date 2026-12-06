@@ -21,6 +21,7 @@ from datetime import datetime
 from platform import system
 
 from modules.utility import FakePortInfo, Calc
+from modules.tiny_reader import TinySAReader
 
 SOAPY = True
 try:
@@ -32,6 +33,7 @@ except ImportError:
     logging.info('SoapySDR Python bindings not found. Install if required.')
 
 threadpool = QThreadPool()
+threadpool.setMaxThreadCount(max(threadpool.maxThreadCount(), 12))
 
 SERIAL_HW = {(0x0483, 0x5740): 'tinySA',
              (0x04b4, 0x0008): 'Nano-VNA',
@@ -42,8 +44,6 @@ SOAPY_HW = {(0x0bda, 0x2838): 'RTL-SDR',
             (0x0403, 0x601f): 'LimeSDR-Mini',
             (0x1d50, 0x6089): 'HackRF-One'}
 
-# specification for waterfall, 3D graph and spectrum graph fixed pixel width
-GRAPH_POINTS = 1024
 
 class USBdevice(QObject):
     stopped = Signal(bool)
@@ -308,9 +308,13 @@ class USBdevice(QObject):
                 if device.sweeping:
                         device.sweeping = False  # the measurement threads keep looping if this is True
         for device in self.devices:
-            if device.threadRunning:
+            # if device.threadRunning:
+            #     logging.debug('waiting for measurement thread to stop')
+            #     time.sleep(0.1)
+            deadline = time.perf_counter() + 2.0
+            while device.threadRunning and time.perf_counter() < deadline:
                 logging.debug('waiting for measurement thread to stop')
-                time.sleep(0.1)
+                time.sleep(0.02)
         self.is_scanning = False
         self.stopped.emit(restart)
 
@@ -447,6 +451,7 @@ class Tiny(QObject):
         self.sn = 0
         self.graph_start = 0
         self.graph_finis = 0
+        self._VALID_RBW = [200, 1000, 3000, 10000, 30000, 100000, 300000, 600000, 850000]
 
     def setDevice(self, usbPort):
         self.setScale()
@@ -535,7 +540,7 @@ class Tiny(QObject):
         logging.debug(f'sweepTimeout = {timeout:.2f} s')
         return timeout
 
-    # def measurement(self, startF, stopF, points, rbw, rbw_auto, depth, maxF, interval, split, sdr_settings, loop=True):
+    # def measurement_new(self, startF, stopF, points, rbw, rbw_auto, depth, maxF, interval, split, sdr_settings, loop=True):
     #     # runs in separate thread
     #     if self.basic:
     #         rbw = np.clip(rbw, 3, 600)
@@ -632,6 +637,7 @@ class Tiny(QObject):
     #                         self.usb.reset_input_buffer()
     #                         break
     #                     firstRun = False
+
     #             timeElapsed = updateTimer.nsecsElapsed()  # how long this batch of measurements has been running, nS
     #             if timeElapsed/1e6 > interval:  # GUI update interval mS
     #                 # send the measurement data to router() in the Analyser class
@@ -639,9 +645,11 @@ class Tiny(QObject):
     #                 self.signals.result.emit(freq, levl, maxl, minl, buffer, self.usbPort, self.sn, self.name, split, False)
     #                 updateTimer.start()
 
-    #         # also send the measurement data to router() at the end of each sweep
-    #         # self.signals.result.emit(freq, levl, maxl, minl, buffer, self.usbPort, self.sn, 0, split, True)
-    #                 self.signals.result.emit(freq, levl, maxl, minl, buffer, self.usbPort, self.sn, self.name, split, True)
+    #             # also send the measurement data to router() at the end of each sweep
+    #             # self.signals.result.emit(freq, levl, maxl, minl, buffer, self.usbPort, self.sn, 0, split, True)
+    #             self.signals.result.emit(freq, levl, maxl, minl, buffer, self.usbPort, self.sn, self.name, split, True)
+
+    #     # close the thread
     #     try:
     #         self.usb.read(2)  # discard the command prompt that the tinySA sends when sweeping ends
     #         self.serialWrite('abort\r')
@@ -652,139 +660,215 @@ class Tiny(QObject):
     #         self.usb.reset_input_buffer()
     #     self.threadRunning = False
 
+    # def measurement_orig(self, startF, stopF, points, rbw, rbw_auto, depth, maxF, interval, split, sdr_settings, loop=True):
+    #     # runs in separate thread
+    #     if self.basic:
+    #         rbw = np.clip(rbw, 3, 600)
+    #         maxF = min(960000000, maxF)
+    #         startF = np.clip(startF, 100000, maxF)
+    #         stopF = np.clip(stopF, 100000, maxF)
+    #     else:
+    #         startF = np.clip(startF, 100000, maxF)
+    #         stopF = np.clip(stopF, 100000, maxF)
+
+    #     self.threadRunning = True
+    #     firstRun = True
+
+    #     # create freq array here.  Non-Tiny devices may send list of freqs measured, so this preserves compatibility
+    #     freq = np.linspace(startF, stopF, points, dtype=np.int64)
+    #     levl = np.full(points, -140, dtype=np.float32)
+    #     maxl = np.full(points, -140, dtype=np.float32)
+    #     minl = np.full(points, 0, dtype=np.float32)
+    #     # buffer = np.full((depth, points), np.nan, dtype=np.float32)  # used for waterfall and calculating averages
+    #     running_sum = np.zeros(points, dtype=np.float32)
+    #     counter = 0 
+
+    #     # self.runTimer.start()  # debug
+    #     # logging.debug(f'elapsed time = {self.runTimer.nsecsElapsed()/1e6:.3f}mS')  # debug
+
+    #     updateTimer = QElapsedTimer()
+    #     updateTimer.start()  # used to trigger the signal that sends measurements to updateGUI()
+
+    #     while self.sweeping:
+    #         if loop:
+    #             command = f'scanraw {int(startF)} {int(stopF)} {int(points)} 3\r'
+    #         else:
+    #             command = f'scanraw {int(startF)} {int(stopF)} {int(points)} 1\r'
+
+    #         self.usb.timeout = 1  # should be from self.sweepTimeout(frequencies)
+
+    #         # firmware versions before 4.177 don't support auto-repeating scanraw so command must be sent each sweep
+    #         if firstRun or not loop:
+    #             try:
+    #                 self.usb.write(command.encode())
+    #                 self.usb.read_until(command.encode() + b'\n{')  # skip command echo
+    #                 dataBlock = ''
+    #             except serial.SerialException:
+    #                 logging.info('serial port exception')
+    #                 self.signals.error.emit(None, 'serial port exception', 'Ok', 'Critical')
+    #                 self.sweeping = False
+    #                 self.usb.reset_input_buffer()
+    #                 break
+
+    #         # read the measurement data from the tinySA
+    #         for point in range(points):
+    #             try:
+    #                 dataBlock = (self.usb.read(3))  # read a block of 3 bytes of data
+    #                 logging.debug(f'dataBlock: {dataBlock}\n')
+    #             except serial.SerialException:
+    #                 self.sweeping = False
+    #                 self.signals.error.emit(None, 'serial port exception', 'Ok', 'Critical')
+    #                 self.usb.reset_input_buffer()
+    #                 break
+    #             if dataBlock == b'}':  # from FW165 jog button press returns different value
+    #                 logging.info('screen touched or jog button pressed')
+    #                 self.signals.error.emit(None, 'screen touched or jog button pressed', 'Ok', 'Info')
+    #                 self.sweeping = False
+    #                 self.usb.reset_input_buffer()
+    #                 break
+    #             try:
+    #                 c, data = struct.unpack('<' + 'cH', dataBlock)
+    #             except struct.error:
+    #                 logging.info(f'data error, dataBlock={dataBlock!r}')
+    #                 self.signals.error.emit(None, 'serial data error', 'Ok', 'Critical')
+    #                 self.sweeping = False
+    #                 self.usb.reset_input_buffer()
+    #                 break
+    #             levl[point] = (data / 32) - self.scale  # scale 0..4095 -> -128..-0.03 dBm
+
+    #             if not self.sweeping:  # end without completing sweep
+    #                 self.usb.reset_input_buffer()
+    #                 break
+
+    #             # If it's the final point of this sweep, set up for the next sweep
+    #             if point == points - 1:
+    #                 np.fmax(levl, maxl, out=maxl)  # compare current level with max and min
+    #                 np.fmin(levl, minl, out=minl)  # and save them back on themselves
+                    
+    #                 # buffer = np.roll(buffer, 1, axis=0)
+    #                 # buffer[0] = levl
+                    
+    #                 # update the running sum
+    #                 running_sum += levl
+    #                 counter += 1
+                    
+    #                 if loop:
+    #                     try:
+    #                         if self.usb.read(2) != b'}{':  # the end of scan marker character is '}{'
+    #                             logging.info('QtTinySA display is out of sync with tinySA frequency')
+    #                             self.signals.error.emit(None, 'QtTinySA display out of sync', 'Ok', 'Critical')
+    #                             self.sweeping = False
+    #                             self.usb.reset_input_buffer()
+    #                             break
+    #                     except serial.SerialException:
+    #                         self.sweeping = False
+    #                         self.signals.error.emit(None, 'serial port exception', 'Ok', 'Critical')
+    #                         self.usb.reset_input_buffer()
+    #                         break
+    #                     firstRun = False
+
+    #             # Check if a GUI update is due, and if so send the measurement data to analyser.router()
+    #             timeElapsed = updateTimer.nsecsElapsed()
+    #             if timeElapsed/1e6 > interval:  # GUI update interval mS
+                
+    #                 wf_freq, wf_levl = Calc.resample_spectrum(freq, levl, is_dBm=True)
+                
+    #                 self.signals.result.emit(wf_freq, wf_levl, maxl, minl, buffer,
+    #                                          self.usbPort, self.sn, self.name, split, False)
+    #                 updateTimer.start()
+
+    #         # The GUI is updated at the end of each sweep otherise some measurements could be lost
+    #         # self.signals.result.emit(freq, levl, maxl, minl, buffer, self.usbPort, self.sn, self.name, split, True)
+    #         self.signals.result.emit(wf_freq, wf_levl, maxl, minl, buffer, self.usbPort, self.sn, self.name, split, True)
+
+    #     # Clean up because the While loop has ended so the thread will stop
+    #     try:
+    #         # discard the command prompt that the tinySA sends when sweeping ends
+    #         self.usb.read(2)  
+    #         # tell the tinySA to abort the auto-repeating scanraw command
+    #         self.serialWrite('abort\r')
+
+    #     except serial.SerialException:
+    #         logging.info('tinySA serial comms failed')
+    #         self.signals.error.emit(None, 'tinySA serial comms failed', 'Ok', 'Critical')
+            
+    #     self.usb.reset_input_buffer()
+    #     self.threadRunning = False      
+
     def measurement(self, startF, stopF, points, rbw, rbw_auto, depth, maxF, interval, split, sdr_settings, loop=True):
-        # runs in separate thread
-        if self.basic:
-            rbw = np.clip(rbw, 3, 600)
-            maxF = min(960000000, maxF)
-            startF = np.clip(startF, 100000, maxF)
-            stopF = np.clip(stopF, 100000, maxF)
-        else:
-            startF = np.clip(startF, 100000, maxF)
-            stopF = np.clip(stopF, 100000, maxF)
-
         self.threadRunning = True
-        firstRun = True
+        
+        # # clamp rbw to valid values for harware
+        # rbw = next(bw for bw in self._VALID_RBW if bw >= rbw)
+        # if self.basic:
+        #     rbw = np.clip(rbw, 3, 600)
+        #     maxF = min(960000000, maxF)
 
-        # create freq array here.  Non-Tiny devices may send list of freqs measured, so this preserves compatibility
-        freq = np.linspace(startF, stopF, points, dtype=np.int64)
-        levl = np.full(points, -140, dtype=np.float32)
-        maxl = np.full(points, -140, dtype=np.float32)
-        minl = np.full(points, 0, dtype=np.float32)
-        buffer = np.full((depth, points), np.nan, dtype=np.float32)  # used for waterfall and calculating averages
+        # # clamp frequencies to valid values for hardware
+        # startF = np.clip(startF, 100000, maxF)
+        # stopF = np.clip(stopF, 100000, maxF)
 
-        # self.runTimer.start()  # debug
-        # logging.debug(f'elapsed time = {self.runTimer.nsecsElapsed()/1e6:.3f}mS')  # debug
+        startF, stopf, rbw, maxF = self.hardware_limit(startF, stopF, rbw, maxF)
 
-        updateTimer = QElapsedTimer()
-        updateTimer.start()  # used to trigger the signal that sends measurements to updateGUI()
+        out_points = Calc.graph_points
+        maxl = np.full(out_points, -140.0, dtype=np.float32)
+        minl = np.full(out_points, 0.0, dtype=np.float32)
+        buffer = np.full((depth, out_points), np.nan, dtype=np.float32)
+
+        self.usbSend()
+
+        tiny = TinySAReader(self.usb, startF, stopF, points, self.scale, interval, loop)
+        tiny.start()
 
         while self.sweeping:
-            if loop:
-                command = f'scanraw {int(startF)} {int(stopF)} {int(points)} 3\r'
-            else:
-                command = f'scanraw {int(startF)} {int(stopF)} {int(points)} 1\r'
+            if not tiny.event_queue.empty():
+                severity, msg = tiny.event_queue.get_nowait()
+                logging.info(f'tinySA: {msg}')
+                self.signals.error.emit(None, msg, 'Ok', severity)
+                self.sweeping = False
+                break
 
-            self.usb.timeout = 1  # should be from self.sweepTimeout(frequencies)
+            try:
+                freqs, power, sweep_complete = tiny.data_queue.get(timeout=5)
+                if freqs is None:
+                    continue  # Loop back to top immediately to read tiny.event_queue
+                if sweep_complete:
+                    np.fmax(power, maxl, out=maxl)
+                    np.fmin(power, minl, out=minl)
+                    buffer[:] = np.roll(buffer, 1, axis=0)
+                    buffer[0] = power
 
-            # firmware versions before 4.177 don't support auto-repeating scanraw so command must be sent each sweep
-            if firstRun or not loop:
-                try:
-                    self.usb.write(command.encode())
-                    self.usb.read_until(command.encode() + b'\n{')  # skip command echo
-                    dataBlock = ''
-                except serial.SerialException:
-                    logging.info('serial port exception')
-                    self.signals.error.emit(None, 'serial port exception', 'Ok', 'Critical')
-                    self.sweeping = False
-                    self.usb.reset_input_buffer()
-                    break
+                self.signals.result.emit(freqs, power, maxl, minl, buffer,
+                                         self.usbPort, self.sn, self.name, split, sweep_complete)
+            except queue.Empty:
+                logging.info('no data from tinySA after 5 seconds; stopped')
+                self.sweeping = False
+                break
 
-            # read the measurement data from the tinySA
-            for point in range(points):
-                try:
-                    dataBlock = (self.usb.read(3))  # read a block of 3 bytes of data
-                    logging.debug(f'dataBlock: {dataBlock}\n')
-                except serial.SerialException:
-                    self.sweeping = False
-                    self.signals.error.emit(None, 'serial port exception', 'Ok', 'Critical')
-                    self.usb.reset_input_buffer()
-                    break
-                if dataBlock == b'}':  # from FW165 jog button press returns different value
-                    logging.info('screen touched or jog button pressed')
-                    self.signals.error.emit(None, 'screen touched or jog button pressed', 'Ok', 'Info')
-                    self.sweeping = False
-                    self.usb.reset_input_buffer()
-                    break
-                try:
-                    c, data = struct.unpack('<' + 'cH', dataBlock)
-                except struct.error:
-                    logging.info(f'data error, dataBlock={dataBlock!r}')
-                    self.signals.error.emit(None, 'serial data error', 'Ok', 'Critical')
-                    self.sweeping = False
-                    self.usb.reset_input_buffer()
-                    break
-                levl[point] = (data / 32) - self.scale  # scale 0..4095 -> -128..-0.03 dBm
-
-                if not self.sweeping:  # end without completing sweep
-                    self.usb.reset_input_buffer()
-                    break
-
-                # If it's the final point of this sweep, set up for the next sweep
-                if point == points - 1:
-                    np.fmax(levl, maxl, out=maxl)  # compare current level with max and min
-                    np.fmin(levl, minl, out=minl)  # and save them back on themselves
-                    
-                    buffer = np.roll(buffer, 1, axis=0)
-                    buffer[0] = levl
-                    
-                    if loop:
-                        try:
-                            if self.usb.read(2) != b'}{':  # the end of scan marker character is '}{'
-                                logging.info('QtTinySA display is out of sync with tinySA frequency')
-                                self.signals.error.emit(None, 'QtTinySA display out of sync', 'Ok', 'Critical')
-                                self.sweeping = False
-                                self.usb.reset_input_buffer()
-                                break
-                        except serial.SerialException:
-                            self.sweeping = False
-                            self.signals.error.emit(None, 'serial port exception', 'Ok', 'Critical')
-                            self.usb.reset_input_buffer()
-                            break
-                        firstRun = False
-
-                # Check if a GUI update is due, and if so send the measurement data to analyser.router()
-                timeElapsed = updateTimer.nsecsElapsed()
-                if timeElapsed/1e6 > interval:  # GUI update interval mS
-                
-                    wf_freq, wf_levl = Calc.max_pool(freq, levl, GRAPH_POINTS)
-                
-                    self.signals.result.emit(wf_freq, wf_levl, maxl, minl, buffer,
-                                             self.usbPort, self.sn, self.name, split, False)
-                    updateTimer.start()
-
-            # The GUI is updated at the end of each sweep otherise some measurements could be lost
-            self.signals.result.emit(freq, levl, maxl, minl, buffer, self.usbPort, self.sn, self.name, split, True)
-
-        # Clean up because the While loop has ended so the thread will stop
-        try:
-            # discard the command prompt that the tinySA sends when sweeping ends
-            self.usb.read(2)  
-            # tell the tinySA to abort the auto-repeating scanraw command
-            self.serialWrite('abort\r')
-
-        except serial.SerialException:
-            logging.info('tinySA serial comms failed')
-            self.signals.error.emit(None, 'tinySA serial comms failed', 'Ok', 'Critical')
-            
-        self.usb.reset_input_buffer()
+        tiny.stop()
+        tiny.wait()
         self.threadRunning = False
+
+    def hardware_limit(self, startF, stopF, rbw, maxF):
+        # clamp rbw to valid values for harware
+        valid_rbw = next(bw for bw in self._VALID_RBW if bw >= rbw)
+        if self.basic:
+            valid_rbw = np.clip(rbw, 3, 600)
+            maxF = min(960000000, maxF)
+
+        if valid_rbw != rbw:
+            logging.info(f'tinySA does not have a {rbw} RBW filter.  Set to {valid_rbw} instead')
+
+        # clamp frequencies to valid values for hardware
+        startF = np.clip(startF, 100000, maxF)
+        stopF = np.clip(stopF, 100000, maxF)
+        return startF, stopF, rbw, maxF
 
     @Slot()
     def usbSend(self):
         while self.fifo.qsize() > 0:
             command = self.fifo.get(block=True, timeout=1)
-            logging.debug(f' command = {command}')
+            logging.info(f'  tinySA {command}')
             self.serialWrite(command)
 
     def serialQuery(self, command):
@@ -843,6 +927,32 @@ class Tiny(QObject):
     def info(self):
         info = self.serialQuery('info\r')
         return info
+
+    def set_spectrum_analyser(self):
+            command = 'output off\r'
+            self.fifo.put(command)
+            command = 'mode low input\r'
+            self.fifo.put(command)
+            command = 'resume\r'
+            self.fifo.put(command)
+
+    def set_sig_gen(self, freq, level, on=True):
+            '''a simple CW sig gen mode, intended for automated testing/level calibration'''
+            level = np.clip(level, -72, -18)
+            command = 'mode high output\r'  # highest level accuracy but not the cleanest signal above 800MHz
+            self.fifo.put(command)
+            command = 'level ' + level + '\r'
+            self.fifo.put(command)
+            command = 'frequency ' + freq + '\r'
+            self.fifo.put(command)
+            command = 'modulation off\r'
+            self.fifo.put(command)
+            if on:
+                command = 'output on\r'
+                self.fifo.put(command)
+            else:
+                command = 'output off\r'
+                self.fifo.put(command)
 
     def serial_num(self):
         sn = self.serialQuery('deviceid\r')
@@ -927,8 +1037,8 @@ class Tiny(QObject):
         self.fifo.put(command)
 
     def setRBW(self, rbw):  # may be called by measurement thread as well as normally ## stop doing that ########
-        logging.debug(f'rbw = {rbw}')
-        command = f'rbw {rbw}\r'
+        logging.info(f'devices: setRBW = {rbw}')
+        command = f'rbw {float(rbw / 1000)}\r'
         self.fifo.put(command)
 
     # def sweepTime(self, seconds):
@@ -1268,57 +1378,59 @@ class SoapySDRDevice(QObject):
             self._set_rtl(sdr_settings)
          
     def _set_lime(self, sdr_settings):
-            self.sdr.set_iq_balance_mode(sdr_settings.get("lime_iq_balance"))
-            self.sdr.set_antenna(sdr_settings.get("lime_rx_ant"))
-            # self.sdr.set_rx_gain(sdr_settings.get("lime_lna_gain"))  # needs to be updated once soapy_rx updated
-            lna = sdr_settings.get("lime_lna_gain")
-            tia = sdr_settings.get("lime_tia_gain")
-            pga = sdr_settings.get("lime_pga_gain")  
+        self.sdr.set_iq_balance_mode(sdr_settings.get("lime_iq_balance"))
+        self.sdr.set_antenna(sdr_settings.get("lime_rx_ant"))
+
+        self.sdr.set_rx_gain(sdr_settings.get("lime_lna_gain"), stage="LNA")
+        self.sdr.set_rx_gain(sdr_settings.get("lime_tia_gain"), stage="TIA")
+        self.sdr.set_rx_gain(sdr_settings.get("lime_pga_gain")  , stage="PGA")
+        
+        dc = sdr_settings.get("lime_dc")
+        if dc == "Hardware":
+            self.sdr.set_dc_offset_removal(mode="hardware")
+        elif dc == "Both":
+            self.sdr.set_dc_offset_removal(mode="both")
+        elif dc == "Software":
+            self.sdr.set_dc_offset_removal(mode="software")
             
-            self.sdr.set_rx_gain(lna, stage="LNA")
-            self.sdr.set_rx_gain(tia, stage="TIA")
-            self.sdr.set_rx_gain(pga, stage="PGA")
-            
-            dc = sdr_settings.get("lime_dc")
-            if dc == "Hardware":
-                self.sdr.set_dc_offset_removal(mode="hardware")
-            elif dc == "Both":
-                self.sdr.set_dc_offset_removal(mode="both")
-            elif dc == "Software":
-                self.sdr.set_dc_offset_removal(mode="software")
-                
-            LIME_PRESETS = [61.44e6 / d for d in (1, 2, 4, 8, 16, 32, 64, 128, 256)]
-            self.sdr.set_preset_sample_rates(LIME_PRESETS)
+        LIME_PRESETS = [61.44e6 / d for d in (1, 2, 4, 8, 16, 32, 64, 128, 256)]
+        self.sdr.set_preset_sample_rates(LIME_PRESETS)
 
     def _set_lime_gfir(self, sdr_settings):
-            # The Lime's low-pass real-time baseband FIR filter must be set after sample rate
-            segment_span = self.sdr.segment_span_hz
-            gfir_ratio = sdr_settings.get("lime_gfir_bw") / 100
-            gfir_bw = segment_span * gfir_ratio
-            if sdr_settings.get("lime_gfir_enable"):
-                self.sdr.set_gfir_lpf_bandwidth(gfir_bw)
-            else:
-                # set it to zero which is hard coded in soapy_receiver to write "DISABLE_GFIR_LPF"
-                self.sdr.set_gfir_lpf_bandwidth(0)  
+        # The Lime's low-pass baseband FIR filter must be set after sample rate so needs a separate setter here
+        segment_span = self.sdr.segment_span_hz
+        gfir_ratio = sdr_settings.get("lime_gfir_bw") / 100
+        gfir_bw = segment_span * gfir_ratio
+        if sdr_settings.get("lime_gfir_enable"):
+            self.sdr.set_gfir_lpf_bandwidth(gfir_bw)
+        else:
+            # set it to zero which is hard coded in soapy_receiver to write "DISABLE_GFIR_LPF"
+            self.sdr.set_gfir_lpf_bandwidth(0)  
+
+    def set_lime_tsg(self):
+        x = 0
 
     def _set_hackrf(self, sdr_settings):
-            IF_gain = sdr_settings.get("hack_if_gain")
-            BB_gain = sdr_settings.get("hack_bb_gain")
-            filter_bw = sdr_settings.get("hack_filter")
-            rx = sdr_settings.get("hack_rx")
-            amp = sdr_settings.get("hack_amp")  # needs an update to soapy_receiver
-            # and we need to do something with those
+        # IF_gain = sdr_settings.get("hack_if_gain")
+        # BB_gain = sdr_settings.get("hack_bb_gain")
+        
+        filter_bw = sdr_settings.get("hack_filter")
+        rx = sdr_settings.get("hack_rx")
+        amp = sdr_settings.get("hack_amp")  # needs an update to soapy_receiver
+        # and we need to do something with those
+        
+        self.sdr.set_rx_gain(sdr_settings.get("hack_if_gain"), stage="LNA")
+        self.sdr.set_rx_gain(sdr_settings.get("hack_bb_gain"), stage="VGA")
 
-            self.sdr.set_antenna("TX/RX")
+        self.sdr.set_antenna("TX/RX")
 
     def _set_rtl(self, sdr_settings):
-            max_rate = sdr_settings.get("rtl_max_rate")
-            agc = sdr_settings.get("rtl_agc_box")
-            bias_T = sdr_settings.get("rtl_bias")
-            # and we need to do something with those
-            
-            rx_gain = sdr_settings.get("rtl_gain")
-            self.sdr.set_rx_gain(rx_gain)
+        max_rate = sdr_settings.get("rtl_max_rate")
+        agc = sdr_settings.get("rtl_agc_box")
+        bias_T = sdr_settings.get("rtl_bias")
+        # and we need to do something with those
+        
+        self.sdr.set_rx_gain(sdr_settings.get("rtl_gain"))
 
     def _set_SDRplay(self, sdr_settings):
         '''
@@ -1385,9 +1497,9 @@ class SoapySDRDevice(QObject):
         # minl = np.full(fft_size, 0, dtype=float)
         # buffer = np.full((depth, fft_size), np.nan, dtype=float)  # used for waterfall and calculating averages
         
-        maxl = np.full(1024, -140, dtype=float)
-        minl = np.full(1024, 0, dtype=float)
-        buffer = np.full((depth, 1024), np.nan, dtype=float)  # used for waterfall and calculating averages
+        maxl = np.full(Calc.graph_points, -140, dtype=float)
+        minl = np.full(Calc.graph_points, 0, dtype=float)
+        buffer = np.full((depth, Calc.graph_points), np.nan, dtype=float)  # used for waterfall and calculating averages
         
         return maxl, minl, buffer
       
@@ -1410,11 +1522,12 @@ class SoapySDRDevice(QObject):
         self.sdr.set_center_frequency(centreF)      
          
         # rbw must be set after the sample rate
-        self.sdr.set_rbw(rbw * 1000)
+        self.sdr.set_rbw(rbw)
         
         # lime GFIR must be set after the sample rate
         if self.driver in ("lime", "limesuiteng"):
             self._set_lime_gfir(sdr_settings)
+            self.sdr.set_offset_tuning(1e6)
       
         # fetch the actual sweep and FFT parameters, which are calculated after setting RBW
         # fft_size = self.sdr.fft_size
@@ -1500,7 +1613,7 @@ class Recorder(QObject):
         self.recording = False
         self.threadRunning = False
         self.setSignals(sigs)
-        self.data_arr = np.full((2,2), np.nan, dtype=np.float32)
+        self.data_arr = np.full((2,2), np.nan, dtype=np.float64)  # ! float32 no good: precision loss for freq > 16MHz !
         self.row_count = 0
         self.dev_num = 0
         self.sn = 0
@@ -1562,7 +1675,7 @@ class FilePlayer(QObject):
         self.threadRunning = False
         self.enabled = True
         self.setSignals(sigs)
-        self.data_arr = np.full((2,2), np.nan, dtype=np.float32)
+        self.data_arr = np.full((2,2), np.nan, dtype=np.float64)
         self.row_count = 0
         self.sn = 0
         self.name = ''

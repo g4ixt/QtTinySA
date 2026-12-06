@@ -130,11 +130,10 @@ class SurfaceGraph(QObject):
         self.surface.setCameraYRotation(angle)
 
 
-
 class QtGraphsWaterfallSync:
     from PySide6.QtGraphs import QValue3DAxis
     
-    def __init__(self, surface_widget, proxy, depth=200, cols=1024):
+    def __init__(self, surface_widget, proxy, depth=200, cols=Calc.graph_points):
         self.surface = surface_widget
         self.proxy = proxy
         self.depth = depth
@@ -231,7 +230,7 @@ class PhaseNoiseGraph(QObject):
         self.box.setParentItem(ui_widget.plotItem)
         self.box.setVisible(False)
 
-    def update(self, index, frequencies, levels, rbw):  # index = marker index in 'frequencies'
+    def update(self, index, frequencies, levels, rbw, min_sb):  # index = marker index in 'frequencies'
         '''M1 is used in max tracking mode to find the frequency and level reference of the signal to be measured'''
 
         # Noise Power is defined in 1Hz bandwidth, so calc correction factors for tinySA filter shape and rbw
@@ -240,18 +239,18 @@ class PhaseNoiseGraph(QObject):
         fStep = frequencies[1] - frequencies[0]
         mask = int((2 * rbw * 1e3) / fStep)
 
-        # lsb freq points in the sideband below the marker excluding nearer than 2 * rbw kHz
-        delta = levels[:index-mask] - levels[index]  # array of levels referenced to the marked carrier
-        freqOffset = (frequencies[index] - frequencies[:index-mask])
-        dBcHz = delta + eqnbw - factor
-        self.lowerSB.setData(freqOffset, dBcHz)
+        # calculate lsb freq point dB relative to the marker excluding nearer than 2 * rbw kHz
+        lsb_delta = levels[:index-mask] - levels[index]  # array of levels referenced to the marked carrier
+        lsb_freq_offset = (frequencies[index] - frequencies[:index-mask])
+        lsb_dBcHz = lsb_delta + eqnbw - factor
+        self.lowerSB.setData(lsb_freq_offset, lsb_dBcHz)
 
-        # usb freq points in the sideband above the marker excluding nearer than 2 * rbw kHz
-        delta = levels[index+mask+1:] - levels[index]  # array of levels referenced to the marked carrier
-        freqOffset = (frequencies[index+mask+1:] - frequencies[index])
-        dBcHz = delta + eqnbw - factor
-        self.upperSB.setData(freqOffset, dBcHz)
-
+        # calculate usb freq point dB relative to the marker excluding nearer than 2 * rbw kHz
+        usb_delta = levels[index+mask+1:] - levels[index]  # array of levels referenced to the marked carrier
+        usb_freq_offset = (frequencies[index+mask+1:] - frequencies[index])
+        usb_dBcHz = usb_delta + eqnbw - factor
+        self.upperSB.setData(usb_freq_offset, usb_dBcHz)
+           
         # show signal frequency from Marker in label box
         self.box.setVisible(True)
         decimal = Calc.precision(frequencies, frequencies[0])
@@ -379,7 +378,7 @@ class SpectrumGraph(QObject):
         super().__init__()
         self._create(s_widget, w_widget, h_widget, m_widget, h_pos)
         self.count = 0  # the number of completed scans
-        self.monitor_data = np.ndarray(2)
+        self.monitor_data = np.ndarray(2, dtype=np.float64)
         self.monitor_idx = 0
         self.startF = None
         self.stopF = None

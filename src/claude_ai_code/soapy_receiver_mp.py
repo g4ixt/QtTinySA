@@ -62,14 +62,48 @@ start() must sit behind `if __name__ == "__main__":` in your top-level script --
 top-level code (e.g. launching the Qt application) runs again inside the child, which for a GUI app means a
 second window opening. This is a standard multiprocessing constraint, not specific to this module, but it's easy
 to miss if you developed against an older Python where Linux's default ("fork") didn't require it.
+
+Release history
+---------------
+A "release" is each time a version of this code was handed over. They were not numbered at the time: the numbers
+below were counted afterwards from the development transcript (23 handovers up to 2026-10-04, 10 more since), so
+treat them as a count, not a promise about size. The first 14 handovers were the threading variant
+(soapy_receiver.py); this multiprocessing file began at release 15. __version__ is simply the latest number.
+
+   1-14  Threading variant, 2026-09-18 .. 2026-09-24: receiver, TSG and loopback calibration, Kaiser-window and
+         ENBW-aware FFT sizing, DC removal, IQ balance, LimeSDR GFIR/oversampling/calibration, live retuning,
+         amplitude calibration.
+  15-23  This multiprocessing file, 2026-09-24 .. 2026-10-04: device in a child process, live commands, shutdown(),
+         set_dc_offset_removal(mode), set_rx_gain/set_tx_gain, TSG commands, multi-segment sweeps.
+  24-33  2026-11-16 .. 2026-11-28:
+     24  docstring audit.
+     25  sweep segmentation compares the fewest-segments plan with one preset tier finer.
+     26  set_auto_couple (span = RBW x ratio).
+     27  generic presets, set_max_fft_size, 1,048,576 default cap, readback of the applied sample rate.
+     28  DISABLE_GFIR_LPF used to switch the Lime GFIR off.
+     29  LO retune retries for the LMS7002M "cannot deliver frequency" fault.
+     30  is_running.
+     31  per-stage gain (stage= on set_rx_gain/set_tx_gain, query_gain_stages()), GFIR/oversampling order and GFIR
+         clamp, a crashed worker reported to the parent.
+     32  set_rbw narrows the span or re-plans a sweep instead of failing; wait() no longer stalls for 5 s.
+     33  set_auto_couple on/off with the new rule (ratio mode removed); single-segment composite length fixed.
+  34     The span/RBW/FFT layout is one pure function of its inputs (plan_layout), so call order cannot matter and
+         five order-dependent setters became one; the sample-rate readback is now a hard check instead of a silent
+         adjustment; simpler LO retune (a dead frequency stays dead for the run); query_sample_rate_range removed;
+         the ENBW constant is cached; version numbering added.
 """
 
+RELEASE = 34
+RELEASE_DATE = "2026-11-28"
+__version__ = str(RELEASE)
+
+import functools
 import logging
 import math
 import multiprocessing
 import queue
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import numpy as np
@@ -98,16 +132,10 @@ logger = logging.getLogger(__name__)
 # devices (not perfectly ideal for any one of them), deliberately overlapping HackRF's and RTL-SDR's practical
 # ranges as well as sitting well within LimeSDR's.
 #
-# The actual, authoritative sample rate range is queried from the device itself -- inside the worker process,
-# as part of _open_device(), via SoapySDR's getSampleRateRange() (superseding the deprecated listSampleRates()).
-# This is deliberately NOT done from the parent process: that would mean a second, short-lived connection to the
-# same hardware before the worker opens its own -- exactly the kind of USB resource-contention risk a great deal
-# of hands-on debugging on this project went into eliminating. The trade-off is timing: if the device's real
-# range differs from this generic fallback, the correction only happens once the worker actually opens the
-# device (reported via event_queue -- see _open_device()), which is necessarily after start(), not available
-# synchronously beforehand the way set_rbw()'s auto-couple messages are. LimeSDR's own driver has a further
-# documented quirk where getSampleRateRange() doesn't report anything useful until the clock rate is already
-# configured -- handled by querying after setSampleRate() has been attempted at least once, not before.
+# The presets are a promise about what your device can do, and keeping it is up to you: give the list for your
+# hardware with set_preset_sample_rates(). The worker checks that the device really applied the rate it was asked for
+# and stops with a clear error if not (see _ReceiverWorker._check_rate_applied()), rather than quietly streaming
+# something other than what was planned.
 DEFAULT_PRESET_SAMPLE_RATES: tuple[float, ...] = (
     20_000_000.0, 10_000_000.0, 5_000_000.0, 2_500_000.0, 2_048_000.0, 1_024_000.0, 500_000.0, 250_000.0,
 )
@@ -122,13 +150,8 @@ MIN_FFT_SIZE = 256
 
 DEFAULT_KAISER_BETA = 10.5
 
-_UNSET = object()  # sentinel: distinguishes "no cache entry" from a cached None (= retries all failed)
-
-# Default span/RBW coupling ratio for auto-couple mode (span = rbw_hz * ratio), matching the industry-standard
-# default used across spectrum analyzer manufacturers (confirmed against Rohde & Schwarz's real-time spectrum
-# documentation, which refers to "span/RBW couplings" as a named feature, and against published default ratios
-# of 100:1 elsewhere in the industry). See SoapyReceiverProcess.set_auto_couple().
-DEFAULT_SPAN_RBW_RATIO = 100.0
+# Appended to the ValueError raised for an unachievable RBW while auto-couple is off.
+_AUTO_COUPLE_HINT = "Enable set_auto_couple(True) to have the span reduced automatically instead."
 
 LIME_VALID_OVERSAMPLING_RATIOS: tuple[int, ...] = (0, 1, 2, 4, 8, 16, 32)
 LIME_CALIBRATE_BANDWIDTH_RANGE_HZ: tuple[float, float] = (2.5e6, 1.2e8)
@@ -165,8 +188,11 @@ def is_lime_driver(driver: str | None) -> bool:
     return bool(driver) and "lime" in driver.lower()
 
 
+@functools.lru_cache(maxsize=64)
 def kaiser_enbw_factor(beta: float, reference_size: int = 8192) -> float:
     """
+    (Cached: it builds an 8192-point window, and planning asks for it once per preset on every change.)
+
     Equivalent noise bandwidth (ENBW), in bins, of a numpy Kaiser window with the given beta -- how much wider
     a window's main lobe is than an ideal rectangular one of the same length, as a multiplying factor. Used by
     calculate_fft_size() to compensate for that broadening, since the achievable RBW is wider than a raw
@@ -174,6 +200,18 @@ def kaiser_enbw_factor(beta: float, reference_size: int = 8192) -> float:
     """
     w = np.kaiser(reference_size, beta)
     return float(reference_size * np.sum(w ** 2) / (np.sum(w) ** 2))
+
+
+def needed_fft_size(
+    rbw_hz: float, sample_rate: float, beta: float = DEFAULT_KAISER_BETA, min_fft_size: int = MIN_FFT_SIZE
+) -> int:
+    """
+    The power-of-two FFT length needed to achieve rbw_hz at sample_rate with a Kaiser window of this beta (see
+    kaiser_enbw_factor()), with no upper limit applied. This is the one place that relationship is written down;
+    everything else -- the cap check, which presets are usable, the layout -- is derived from it.
+    """
+    ideal = (sample_rate / rbw_hz) * kaiser_enbw_factor(beta)
+    return max(min_fft_size, 1 << max(1, int(ideal - 1)).bit_length())
 
 
 def calculate_fft_size(
@@ -184,29 +222,24 @@ def calculate_fft_size(
     min_fft_size: int = MIN_FFT_SIZE,
 ) -> int:
     """
-    Compute the power-of-two FFT size needed to achieve rbw_hz at sample_rate, accounting for the Kaiser
-    window's ENBW (see kaiser_enbw_factor()). Raises ValueError, naming the finest achievable RBW instead, if
-    the required FFT size would exceed max_fft_size.
+    needed_fft_size(), but raising ValueError -- naming the finest achievable RBW instead -- if the FFT needed
+    would exceed max_fft_size.
     """
     if rbw_hz <= 0:
         raise ValueError("rbw_hz must be > 0")
     if sample_rate <= 0:
         raise ValueError("sample_rate must be > 0")
 
-    enbw_factor = kaiser_enbw_factor(beta)
-    ideal = (sample_rate / rbw_hz) * enbw_factor
-    fft_size = 1 << max(1, int(ideal - 1)).bit_length()
-
+    fft_size = needed_fft_size(rbw_hz, sample_rate, beta, min_fft_size)
     if fft_size > max_fft_size:
-        achievable_rbw = (sample_rate / max_fft_size) * enbw_factor
+        achievable_rbw = (sample_rate / max_fft_size) * kaiser_enbw_factor(beta)
         raise ValueError(
             f"Requested RBW {rbw_hz:.1f} Hz is not achievable at a {sample_rate:.0f} Hz sample rate (span) "
             f"with Kaiser beta {beta:.2f} and a max FFT size of {max_fft_size}. The finest achievable RBW at "
             f"this span is approximately {achievable_rbw:.1f} Hz -- increase the RBW, reduce the span, or "
             f"lower the Kaiser beta."
         )
-
-    return max(min_fft_size, fft_size)
+    return fft_size
 
 
 def make_window(size: int, beta: float) -> np.ndarray:
@@ -284,6 +317,87 @@ def choose_sweep_segmentation(total_span_hz: float, preset_sample_rates) -> tupl
     return num_segments, segment_span_nominal, sample_rate
 
 
+@dataclass(frozen=True)
+class PlanInputs:
+    """Everything the span/RBW/FFT layout depends on. Frozen: a change is a new object, never an edit."""
+
+    presets: tuple[float, ...]                   # usable sample rates, ascending
+    rbw: float = 10_000.0
+    beta: float = DEFAULT_KAISER_BETA
+    max_fft_size: int = MAX_FFT_SIZE
+    auto_couple: bool = True
+    span: float | None = None                    # single capture: the span wanted (None = the widest preset)
+    sweep: tuple[float, float] | None = None     # (start_hz, stop_hz); when set, a sweep replaces the single capture
+    output_mode: str = "segments"
+
+
+@dataclass(frozen=True)
+class Layout:
+    """What the plan comes to. `unconstrained` is what it would have been with no RBW limit, for reporting."""
+
+    sample_rate: float
+    fft_size: int
+    num_segments: int
+    segment_span_nominal_hz: float
+    unconstrained: tuple[int, float]             # (num_segments, sample_rate)
+
+
+def plan_layout(i: PlanInputs) -> Layout:
+    """
+    The whole span/RBW/FFT policy, in one place. A pure function: the same inputs always give the same layout, so
+    the order the settings were made in cannot matter.
+
+    A sample rate is usable if the FFT needed for the RBW at that rate fits max_fft_size. With auto_couple on,
+    only usable rates are considered, so an RBW the requested span can't have costs as little as possible, the way a
+    real analyzer behaves:
+      - single capture: the widest usable rate no wider than the span asked for (the span is reduced);
+      - sweep: the span is kept, and choose_sweep_segmentation() is run over the usable rates only (narrower,
+        more numerous segments -- a slower sweep, not a narrower one).
+    With auto_couple off every rate is considered, so an RBW that can't be had raises ValueError instead. A span
+    that was never asked for (a fresh receiver) is not a request: it simply becomes the widest rate that fits.
+    ValueError also means that not even the smallest rate is fine enough (its message names the finest RBW there).
+    """
+    fits = lambda rate: needed_fft_size(i.rbw, rate, i.beta) <= i.max_fft_size
+    fitting = [r for r in i.presets if fits(r)]
+    pool = fitting if i.auto_couple else list(i.presets)
+    if i.sweep is not None:
+        total = i.sweep[1] - i.sweep[0]
+        wanted = choose_sweep_segmentation(total, i.presets)
+        n, nominal, rate = choose_sweep_segmentation(total, pool) if pool else (1, 0.0, None)
+        unconstrained = (wanted[0], wanted[2])
+    elif i.span is None:  # no span asked for, so nothing to fall short of: the widest rate that fits, strict or not
+        rate = max(fitting, default=None)
+        n, nominal, unconstrained = 1, rate, (1, rate)
+    else:
+        wanted_rate = choose_sample_rate_for_span(i.span, i.presets)
+        rate = max((r for r in pool if r <= wanted_rate), default=None)
+        n, nominal, unconstrained = 1, rate, (1, wanted_rate)
+    try:  # the single place a refusal is raised; with rate None nothing fits, and the smallest rate says why
+        fft_size = calculate_fft_size(
+            i.rbw, rate if rate is not None else min(i.presets), i.beta, max_fft_size=i.max_fft_size
+        )
+    except ValueError as exc:
+        hint = "" if i.auto_couple or rate is None else f" {_AUTO_COUPLE_HINT}"  # only when auto-couple would help
+        raise ValueError(f"{exc}{hint}") from exc
+    return Layout(rate, fft_size, n, nominal, unconstrained)
+
+
+def describe_layout(i: PlanInputs, layout: Layout) -> str | None:
+    """A sentence on how the layout departs from what was asked for, or None when it is exactly what was asked."""
+    if (layout.num_segments, layout.sample_rate) == layout.unconstrained:
+        return None
+    if i.sweep is None:
+        return (
+            f"Auto-couple: RBW {i.rbw:g} Hz is not achievable at the requested span "
+            f"({layout.unconstrained[1]:.0f} Hz); span set to {layout.sample_rate:.0f} Hz, the widest at which it is"
+        )
+    return (
+        f"Auto-couple: sweep re-planned for RBW {i.rbw:g} Hz: {layout.num_segments} segment(s) of "
+        f"{layout.sample_rate:.0f} Hz (unconstrained plan: {layout.unconstrained[0]} of "
+        f"{layout.unconstrained[1]:.0f} Hz)"
+    )
+
+
 def compute_segment_crop_bins(fft_size: int, sample_rate: float, segment_span_nominal_hz: float) -> int:
     """
     Number of bins to trim from each side of an internal segment boundary when stitching a composite sweep, so
@@ -296,6 +410,18 @@ def compute_segment_crop_bins(fft_size: int, sample_rate: float, segment_span_no
         return 0
     bin_spacing = sample_rate / fft_size
     return max(0, round((excess_hz / 2.0) / bin_spacing))
+
+
+def composite_slice(index: int, num_segments: int, fft_size: int, crop_bins: int) -> tuple[int, int]:
+    """
+    The (lo, hi) bin range kept from segment `index` when stitching a composite sweep: crop_bins are trimmed only
+    where a segment meets a neighbour, never from the outer edges of the whole sweep. A lone segment therefore
+    keeps everything -- it has no neighbours (this used to be treated as "the first segment" and had its top edge
+    trimmed, so a single-segment composite came out shorter than composite_size promised).
+    """
+    lo = 0 if index == 0 else crop_bins
+    hi = fft_size if index == num_segments - 1 else fft_size - crop_bins
+    return lo, hi
 
 
 def compute_composite_size(fft_size: int, num_segments: int, crop_bins: int) -> int:
@@ -332,46 +458,6 @@ def list_devices() -> list[SoapyDeviceInfo]:
     return results
 
 
-def query_sample_rate_range(
-    driver: str, device_args: dict[str, str] | None = None, direction: int = SOAPY_SDR_RX, channel: int = 0
-) -> list[tuple[float, float, float]]:
-    """
-    Open a short-lived connection purely to ask a device what sample rates it actually supports (via
-    getSampleRateRange(), superseding the deprecated listSampleRates()), then release it immediately. Returns a
-    list of (minimum_hz, maximum_hz, step_hz) tuples -- step_hz of 0.0 means continuously variable within that
-    range; a device can report more than one disjoint range (RTL-SDR's R820T-based units, for example,
-    typically report two: roughly 225-300 kHz and 900 kHz-3.2 MSps, with an unstable gap in between that isn't
-    included in either).
-
-    SAFETY: this opens its own SoapySDR.Device connection. Only call this standalone -- e.g. once at
-    application startup, to help populate a UI or pick a sensible preset list -- never while a
-    SoapyReceiverProcess for the same device is also open or about to open, since the two connections can
-    contend for the same USB/hardware resource. This module's own pre-start() computations deliberately do NOT
-    call this, for exactly that reason -- see DEFAULT_PRESET_SAMPLE_RATES's module comment and
-    _ReceiverWorker._reconcile_actual_sample_rate(), which handles per-device correctness a different, safer way
-    (reading back the actual applied rate from inside the one real worker connection, after it opens).
-
-    Known driver quirk: LimeSDR's getSampleRateRange() has historically not reported anything useful until the
-    device's clock rate is already configured, which a fresh, unconfigured connection like this one won't have
-    done -- expect an empty or unhelpful result for Lime devices specifically; this is most useful for devices
-    like RTL-SDR and HackRF whose range doesn't depend on prior configuration.
-
-    Returns an empty list if the query fails for any reason (device not found, driver doesn't implement it,
-    etc.) rather than raising, since this is meant as an optional, best-effort capability check.
-    """
-    args = device_args or {"driver": driver}
-    device = None
-    try:
-        device = SoapySDR.Device(args)
-        ranges = device.getSampleRateRange(direction, channel)
-        return [(r.minimum(), r.maximum(), r.step()) for r in ranges]
-    except Exception:
-        logger.exception("Failed to query sample rate range for driver=%s", driver)
-        return []
-    finally:
-        del device  # no explicit close() in the SoapySDR Python API; dropping the reference releases it
-
-
 def query_gain_stages(
     driver: str, device_args: dict[str, str] | None = None, direction: int = SOAPY_SDR_RX, channel: int = 0
 ) -> dict[str, tuple[float, float, float]]:
@@ -380,9 +466,9 @@ def query_gain_stages(
     {stage_name: (minimum_db, maximum_db, step_db)} -- e.g. LimeSDR RX: LNA/TIA/PGA; HackRF RX: LNA (0-40 dB in 8 dB
     steps), AMP (0 or 14 dB), VGA (0-62 dB in 2 dB steps). A step of 0.0 means continuously variable.
 
-    Same safety rules as query_sample_rate_range(), for the same reason: this opens its own connection, so use it
-    standalone (e.g. once at start-up, to populate a UI) and never while a SoapyReceiverProcess for the same device
-    is open or about to open. Returns an empty dict if the query fails for any reason.
+    This opens its own short-lived connection to the device, so use it standalone (e.g. once at start-up, to
+    populate a UI) and never while a SoapyReceiverProcess for the same device is open or about to open -- two
+    connections to one device can contend for the same USB resource. Returns an empty dict if the query fails.
     """
     args = device_args or {"driver": driver}
     device = None
@@ -445,9 +531,8 @@ class _ReceiverWorker:
         self._rx_stream = None
         self._tsg_active = False  # while True, spectra go to calibration_queue instead of data_queue
         self._last_good_center: float | None = None  # last single-capture center that actually locked
-        # requested center -> frequency actually achieved (None = every retry failed); see _apply_frequency()
-        self._retune_cache: dict[float, float | None] = {}
-        self._retune_skip_counts: dict[float, int] = {}
+        self._worked: dict[float, float] = {}  # requested center -> the nearby frequency that locked
+        self._dead: set[float] = set()  # requested centers where nothing locked (see _apply_frequency())
 
     # -- device lifecycle -------------------------------------------------------------------------------------
     def _is_lime(self) -> bool:
@@ -503,7 +588,8 @@ class _ReceiverWorker:
         self._event_queue.put((
             "status",
             f"Opened {self._s['driver']} device, streaming at {self._s['sample_rate']:.0f} Sps, "
-            f"FFT size {self._s['fft_size']}, Kaiser beta {self._s['kaiser_beta']:.2f}",
+            f"FFT size {self._s['fft_size']}, Kaiser beta {self._s['kaiser_beta']:.2f} "
+            f"(soapy_receiver_mp release {RELEASE})",
         ))
 
     def _close_device(self) -> None:
@@ -537,7 +623,7 @@ class _ReceiverWorker:
             self._device.setSampleRate(SOAPY_SDR_RX, 0, self._s["sample_rate"])
         except Exception:
             logger.exception("Failed to set sample rate")
-        self._reconcile_actual_sample_rate()
+        self._check_rate_applied()
         if self._apply_frequency() is None and not self._s.get("sweep_active"):
             # No previously-locked frequency to fall back on, so streaming would produce data whose frequency is
             # unknown -- worse than no data. (Sweep mode retunes every segment itself, so this initial tune is
@@ -547,49 +633,26 @@ class _ReceiverWorker:
                 f"not starting the stream. Try a slightly different center frequency."
             )
 
-    def _reconcile_actual_sample_rate(self) -> None:
+    def _check_rate_applied(self) -> None:
         """
-        Read back the sample rate the device actually applied (via getSampleRate()) and correct our own state
-        to match if it differs from what was requested -- drivers commonly clamp/round silently rather than
-        raise, so this is the authoritative source of truth for "what rate is this device really running at",
-        not the generic preset fallback computed parent-side before the device was ever open (see
-        DEFAULT_PRESET_SAMPLE_RATES's module comment). If the requested rate wasn't achievable and the actual
-        rate makes the current RBW infeasible too, the FFT size is clamped to max_fft_size (a degraded-but-
-        working fallback) rather than aborting the whole device open over an RBW mismatch -- reported either
-        way via event_queue.
+        Stop, with a clear error, if the device did not apply the sample rate it was asked for. Drivers often clamp or
+        round silently, and the layout (FFT size, sweep segments, GFIR bandwidth) was planned for the requested rate,
+        so carrying on at any other rate would give wrong frequency axes and RBWs. The remedy is in the caller's hands:
+        list only rates the device can really do in set_preset_sample_rates(). 0.1% is allowed for ordinary rounding.
         """
         if self._device is None:
             return
-        requested_rate = self._s["sample_rate"]
+        wanted = self._s["sample_rate"]
         try:
-            actual_rate = self._device.getSampleRate(SOAPY_SDR_RX, 0)
+            applied = self._device.getSampleRate(SOAPY_SDR_RX, 0)
         except Exception:
-            logger.exception("Failed to read back actual sample rate; trusting the requested value")
+            logger.exception("Could not read back the sample rate; assuming the requested value was applied")
             return
-
-        if not actual_rate or abs(actual_rate - requested_rate) <= max(1.0, requested_rate * 1e-6):
-            return  # close enough to the request to not be worth reporting
-
-        self._s["sample_rate"] = actual_rate
-        try:
-            fft_size = calculate_fft_size(
-                self._s["rbw"], actual_rate, self._s["kaiser_beta"], max_fft_size=self._s["max_fft_size"]
+        if applied and abs(applied - wanted) > wanted * 1e-3:
+            raise RuntimeError(
+                f"The device applied a sample rate of {applied:.0f} Hz instead of the {wanted:.0f} Hz requested. "
+                f"Use set_preset_sample_rates() to list only rates this device can do."
             )
-            self._s["fft_size"] = fft_size
-            self._event_queue.put((
-                "status",
-                f"Device reported actual sample rate {actual_rate:.0f} Hz (requested {requested_rate:.0f} Hz); "
-                f"FFT size adjusted to {fft_size} for the current RBW",
-            ))
-        except ValueError:
-            fft_size = self._s["max_fft_size"]
-            self._s["fft_size"] = fft_size
-            self._event_queue.put((
-                "error",
-                f"Device reported actual sample rate {actual_rate:.0f} Hz (requested {requested_rate:.0f} Hz); "
-                f"the current RBW is no longer achievable at this rate. Using the maximum FFT size "
-                f"({fft_size}) instead -- call set_rbw() again with a coarser value once notified.",
-            ))
 
     def _supports_offset_tuning_arg(self) -> bool:
         if self._device is None:
@@ -607,129 +670,71 @@ class _ReceiverWorker:
         except Exception:
             return False
 
-    # Escalating ladder of offsets tried when a retune fails -- see _apply_frequency()'s docstring. Each step is
-    # tried both above and below the requested frequency before moving to the next, larger step.
-    _FREQUENCY_RETRY_OFFSETS_HZ: tuple[float, ...] = (1e3, 10e3, 100e3, 1e6)
+    # Frequencies tried when the LO won't lock at the one asked for, nearest first -- see _apply_frequency().
+    _RETUNE_OFFSETS_HZ: tuple[float, ...] = (0.0, 1e3, -1e3, 10e3, -10e3, 100e3, -100e3, 1e6, -1e6)
 
-    # A frequency that exhausted the whole ladder is not retried on every request -- each failed attempt makes
-    # the chip run its VCO calibration search, which is slow, so retrying a hopeless frequency every sweep
-    # cycle would drag down the whole sweep. It is re-attempted only on every Nth request, in case conditions
-    # (temperature, board state) have changed.
-    _FAILED_FREQUENCY_RETRY_EVERY = 50
+    def _try_set_frequency(self, freq: float, sweep: bool) -> bool:
+        """Ask the device for freq (with RF/NCO offset tuning in single-capture mode, if any); True if it locked."""
+        offset_hz = 0.0 if sweep else self._s["tuning_offset_hz"]
+        try:
+            if offset_hz and self._supports_offset_tuning_arg():
+                self._device.setFrequency(SOAPY_SDR_RX, 0, freq, {"OFFSET": str(offset_hz)})
+            elif offset_hz and self._supports_offset_tuning_components():
+                self._device.setFrequency(SOAPY_SDR_RX, 0, "RF", freq + offset_hz)
+                self._device.setFrequency(SOAPY_SDR_RX, 0, "BB", -offset_hz)
+            else:
+                if offset_hz:
+                    logger.info("Offset tuning requested but unsupported by this device; ignoring")
+                self._device.setFrequency(SOAPY_SDR_RX, 0, freq)
+            return True
+        except Exception:
+            return False
 
     def _apply_frequency(self, center_freq: float | None = None) -> float | None:
         """
-        Apply a center frequency, retrying at nearby offsets if the device's LO synthesizer fails to lock at
-        the exact requested value, and returning whatever frequency actually ended up tuned (which the caller
-        MUST use for its own frequency axis -- see _run_single_loop()/_run_sweep_loop()) rather than assuming
-        the request was honored exactly.
+        Tune to center_freq (default: the single-capture center) and return the frequency actually tuned, which the
+        caller MUST use for its frequency axis. If the LO won't lock at the exact value, nearby frequencies are tried
+        (_RETUNE_OFFSETS_HZ): the LMS7002M's RX synthesizer intermittently fails to lock ("cannot deliver frequency")
+        at specific frequencies -- a long-documented quirk (many MyriadRF forum threads; e.g. 100.1 MHz failing while
+        100.0 and 100.2 MHz both lock) whose chip-level fixes SoapySDR doesn't expose.
 
-        With no argument, uses self._s["center_freq"] (the single-capture/live-retune path) and also writes the
-        actual achieved value back into it, so later reads of that key (e.g. at the top of _run_single_loop())
-        see ground truth. Called with an explicit value per segment during a sweep (see _run_sweep_loop()), in
-        which case self._s["center_freq"] is left untouched (unused in sweep mode) and RF/NCO offset tuning is
-        skipped entirely -- unsupported in combination with sweeping for now, since each segment has its own LO
-        position and the interaction needs more thought than a quick bolt-on deserves.
-
-        Why retrying matters: the LMS7002M's RX LO synthesizer can intermittently fail to lock ("cannot deliver
-        frequency") at specific frequencies -- a long-documented hardware/firmware quirk (MyriadRF discourse has
-        many "SetFrequencySXR(...) - cannot deliver frequency" threads spanning years, e.g. 100.1 MHz failing
-        while 100.0/100.2 MHz both work). The community's own low-level fixes (VCO bias current, LDO voltage
-        register tweaks) aren't exposed through SoapySDR at all; the workaround that consistently appears across
-        those reports is simply retuning a small amount, which is what this does automatically. Returns None if
-        every attempt fails, in which case the device's actual tuned state is unknown/unchanged -- callers
-        should treat that the same as any other failed capture (skip this cycle/segment).
+        A frequency that needed an offset is remembered and gone to directly next time. One where nothing locked is
+        remembered as dead for the rest of this run and not retried (each failed attempt costs a slow VCO
+        calibration). Each outcome is reported once. Returns None if nothing locked. Single-capture mode also stores
+        the result in self._s["center_freq"] so later reads see the truth; sweep mode leaves that alone (and skips
+        RF/NCO offset tuning entirely).
         """
         if self._device is None:
             return None
-        if center_freq is None:
-            center_freq = self._s["center_freq"]
-        sweep_active = bool(self._s.get("sweep_active"))
-        offset_hz = 0.0 if sweep_active else self._s["tuning_offset_hz"]
-
-        def _tune(freq: float) -> bool:
-            try:
-                if offset_hz and self._supports_offset_tuning_arg():
-                    self._device.setFrequency(SOAPY_SDR_RX, 0, freq, {"OFFSET": str(offset_hz)})
-                elif offset_hz and self._supports_offset_tuning_components():
-                    self._device.setFrequency(SOAPY_SDR_RX, 0, "RF", freq + offset_hz)
-                    self._device.setFrequency(SOAPY_SDR_RX, 0, "BB", -offset_hz)
-                else:
-                    if offset_hz:
-                        logger.info("Offset tuning requested but unsupported by this device; ignoring")
-                    self._device.setFrequency(SOAPY_SDR_RX, 0, freq)
-                return True
-            except Exception:
-                return False
-
-        previous = self._retune_cache.get(center_freq, _UNSET)
-        actual: float | None = None
-        run_ladder = True
-
-        if previous is None:
-            # Known unlockable: skip the hardware entirely most of the time (see _FAILED_FREQUENCY_RETRY_EVERY).
-            skips = self._retune_skip_counts.get(center_freq, 0) + 1
-            self._retune_skip_counts[center_freq] = skips
-            if skips % self._FAILED_FREQUENCY_RETRY_EVERY != 0:
-                return self._tuning_failed(center_freq, sweep_active, report=False)
-        elif previous is not _UNSET:
-            # Known to need an offset: go straight to the frequency that worked last time.
-            if _tune(previous):
-                actual, run_ladder = previous, False
-            else:
-                del self._retune_cache[center_freq]  # that no longer works; start over as if never seen
-                previous = _UNSET
-
-        if run_ladder:
-            actual = center_freq if _tune(center_freq) else None
-            if actual is None:
-                for step in self._FREQUENCY_RETRY_OFFSETS_HZ:
-                    for trial in (center_freq + step, center_freq - step):
-                        if trial > 0 and _tune(trial):
-                            actual = trial
-                            break
-                    if actual is not None:
-                        break
-
-        if actual is None:
-            self._retune_cache[center_freq] = None
-            # Report only the first time; later periodic re-attempts that fail again stay silent.
-            return self._tuning_failed(center_freq, sweep_active, report=previous is _UNSET)
-
-        if actual == center_freq:
-            if previous is None:
-                self._event_queue.put(("status", f"Tuning at {center_freq:.0f} Hz has recovered"))
-            self._retune_cache.pop(center_freq, None)
-            self._retune_skip_counts.pop(center_freq, None)
+        center_freq = self._s["center_freq"] if center_freq is None else center_freq
+        sweep = bool(self._s.get("sweep_active"))
+        if center_freq in self._dead:
+            return self._tuning_failed(center_freq, sweep, report=False)
+        first = [self._worked[center_freq]] if center_freq in self._worked else []
+        for trial in first + [center_freq + offset for offset in self._RETUNE_OFFSETS_HZ]:
+            if trial > 0 and self._try_set_frequency(trial, sweep):
+                break
         else:
-            if previous != actual:  # new outcome for this frequency (first time, or it moved) -- report once
-                logger.warning(
-                    "LO failed to lock at %.0f Hz (known LMS7002M PLL tuning limitation); retuned to %.0f Hz "
-                    "instead", center_freq, actual,
-                )
-                self._event_queue.put((
-                    "status",
-                    f"Could not tune to {center_freq:.0f} Hz (LO PLL lock failure); tuned to {actual:.0f} Hz "
-                    f"instead",
-                ))
-            self._retune_cache[center_freq] = actual
-            self._retune_skip_counts.pop(center_freq, None)
+            self._dead.add(center_freq)
+            return self._tuning_failed(center_freq, sweep, report=True)
+        if trial != center_freq and self._worked.get(center_freq) != trial:
+            self._worked[center_freq] = trial
+            logger.warning("LO failed to lock at %.0f Hz (known LMS7002M quirk); using %.0f Hz", center_freq, trial)
+            self._event_queue.put((
+                "status",
+                f"Could not tune to {center_freq:.0f} Hz (LO PLL lock failure); tuned to {trial:.0f} Hz instead",
+            ))
+        if not sweep:
+            self._s["center_freq"] = self._last_good_center = trial
+        return trial
 
-        if not sweep_active:
-            self._s["center_freq"] = actual
-            self._last_good_center = actual
-        return actual
-
-    def _tuning_failed(self, center_freq: float, sweep_active: bool, report: bool) -> None:
-        """Common exit for a retune that produced no lock. Reports (once -- see _apply_frequency()) and, in
-        single-capture mode, reverts the frequency axis to the last frequency that actually locked."""
+    def _tuning_failed(self, center_freq: float, sweep: bool, report: bool) -> None:
+        """Common exit when nothing locked: report (once) and, in single-capture mode, keep the axis truthful."""
         if report:
             logger.error("Failed to set frequency near %.0f Hz after retries", center_freq)
             self._event_queue.put(("error", f"Failed to tune to {center_freq:.0f} Hz (or any nearby frequency)"))
-        if not sweep_active and self._last_good_center is not None:
-            # Keep the frequency axis truthful: the hardware is presumably still where it last locked, so label
-            # data with that, not the frequency that was requested but never reached.
-            self._s["center_freq"] = self._last_good_center
+        if not sweep and self._last_good_center is not None:
+            self._s["center_freq"] = self._last_good_center  # the hardware is presumably still where it last locked
         return None
 
     def _apply_rx_gain(self) -> None:
@@ -852,7 +857,7 @@ class _ReceiverWorker:
             logger.exception("Failed to set LimeSDR OVERSAMPLING")
             return
         # Setting oversampling re-initialises the sample-rate configuration, so confirm what rate we have now.
-        self._reconcile_actual_sample_rate()
+        self._check_rate_applied()
 
     def _apply_gfir_lpf(self) -> None:
         bw = self._s.get("gfir_lpf_bandwidth")
@@ -864,12 +869,12 @@ class _ReceiverWorker:
                 # key, not ENABLE_GFIR_LPF with a zero bandwidth -- the latter does not actually disable it.
                 self._device.writeSetting(SOAPY_SDR_RX, 0, "DISABLE_GFIR_LPF", str(bw))
                 return
-            sample_rate = self._s["sample_rate"]  # the ACTUAL rate, after _reconcile_actual_sample_rate()
+            sample_rate = self._s["sample_rate"]  # the rate in use, confirmed by _check_rate_applied()
             if bw > sample_rate:
                 # LimeSuite documents the valid GFIR bandwidth as 0-100% of the sample rate. Exceeding it doesn't
-                # fail cleanly -- it leaves the datapath returning all-zero samples (-400 dB spectra). The actual
-                # rate can be lower than the one this bandwidth was chosen against (the device may have clamped
-                # it), so this has to be checked here, against the real rate, not when the value was set.
+                # fail cleanly -- it leaves the datapath returning all-zero samples (-400 dB spectra). The caller
+                # often derives this bandwidth from segment_span_hz before the layout is final, so it is checked
+                # here, against the rate actually in use, not when it was set.
                 self._event_queue.put((
                     "status",
                     f"GFIR bandwidth {bw:.0f} Hz exceeds the sample rate ({sample_rate:.0f} Hz; valid range is "
@@ -1140,12 +1145,7 @@ class _ReceiverWorker:
                 if output_mode == "segments":
                     self._emit(freqs, power)
                 elif cycle_ok:
-                    if i == 0:
-                        lo, hi = 0, fft_size - crop_bins
-                    elif i == num_segments - 1:
-                        lo, hi = crop_bins, fft_size
-                    else:
-                        lo, hi = crop_bins, fft_size - crop_bins
+                    lo, hi = composite_slice(i, num_segments, fft_size, crop_bins)
                     composite_freqs_parts.append(freqs[lo:hi])
                     composite_power_parts.append(power[lo:hi])
 
@@ -1180,8 +1180,7 @@ class SoapyReceiverProcess:
     set_span, set_sweep, set_rbw, set_auto_couple, set_rx_gain, set_antenna, set_bandwidth, set_dc_offset_removal,
     set_iq_balance_mode, set_auto_calibrate, set_gfir_lpf_bandwidth, set_oversampling, set_kaiser_beta,
     set_max_fft_size, set_offset_tuning, set_amplitude_calibration, clear_amplitude_calibration, start, stop,
-    wait), plus query_sample_rate_range() and query_gain_stages() (standalone capability-query utilities, see their
-    own docstrings), plus
+    wait), plus query_gain_stages() (a standalone utility, see its docstring), plus
     set_tx_gain(), set_tx_antenna(), enable_tsg(), disable_tsg() -- new here, since the threading version let
     LimeLoopbackCalibrator reach into receiver.device directly, which isn't possible across a process boundary.
 
@@ -1224,34 +1223,21 @@ class SoapyReceiverProcess:
         self._tx_channel: int = 0
 
         self._center_freq: float = 100e6
-        self._span: float = DEFAULT_PRESET_SAMPLE_RATES[0]
-        self._sample_rate: float = self._span
-        self._sweep_active: bool = False
-        self._sweep_start_hz: float | None = None
-        self._sweep_stop_hz: float | None = None
-        self._num_segments: int = 1
-        self._segment_span_nominal_hz: float | None = None
-        self._sweep_output_mode: str = "segments"
-        self._auto_couple_enabled: bool = False
-        self._auto_couple_ratio: float = DEFAULT_SPAN_RBW_RATIO
+        # The span / RBW / FFT layout is never stored piecemeal: it is always plan_layout() of these inputs.
+        self._inputs = PlanInputs(presets=tuple(sorted(DEFAULT_PRESET_SAMPLE_RATES)))
+        self._layout = plan_layout(self._inputs)
+        self._note: str | None = None  # how the layout departs from what was asked, so _change() reports changes only
         self._bandwidth: float | None = None
         self._rx_gain: float | None = None
         self._rx_agc: bool = False
         self._rx_stage_gains: dict[str, float] = {}
         self._antenna: str | None = None
-        self._preset_sample_rates: list[float] = list(DEFAULT_PRESET_SAMPLE_RATES)
         self._dc_offset_mode: str = "software"
         self._iq_balance_removal: bool = True
         self._auto_calibrate: bool = True
         self._gfir_lpf_bandwidth: float | None = None
         self._oversampling: int = 0
         self._tuning_offset_hz: float = 0.0
-        self._kaiser_beta: float = DEFAULT_KAISER_BETA
-        self._max_fft_size: int = MAX_FFT_SIZE
-        self._rbw: float = 10_000.0
-        self._fft_size: int = calculate_fft_size(
-            self._rbw, self._sample_rate, self._kaiser_beta, max_fft_size=self._max_fft_size
-        )
         self._cal_freqs_hz: np.ndarray | None = None
         self._cal_offsets_db: np.ndarray | None = None
 
@@ -1266,14 +1252,6 @@ class SoapyReceiverProcess:
     ) -> dict[str, tuple[float, float, float]]:
         """See the module-level query_gain_stages() -- same function, same safety caveats."""
         return query_gain_stages(driver, device_args, direction, channel)
-
-    @staticmethod
-    def query_sample_rate_range(
-        driver: str, device_args: dict[str, str] | None = None, direction: int = SOAPY_SDR_RX, channel: int = 0
-    ) -> list[tuple[float, float, float]]:
-        """See the module-level query_sample_rate_range() -- same function, same safety caveats about when
-        it's safe to call relative to a SoapyReceiverProcess for the same device."""
-        return query_sample_rate_range(driver, device_args, direction, channel)
 
     def _is_lime_driver(self) -> bool:
         return is_lime_driver(self._driver)
@@ -1304,26 +1282,53 @@ class SoapyReceiverProcess:
         self._check_idle("antenna")
         self._antenna = antenna
 
-    def set_span(self, span_hz: float) -> None:
-        self._check_idle("span")
-        self._sample_rate = choose_sample_rate_for_span(span_hz, self._preset_sample_rates)
-        self._span = span_hz
-        self._sweep_active = False
-        self._auto_couple_enabled = False  # setting span manually takes back control from auto-couple
+    # ------------------------------------------------------------------
+    # Span / RBW / FFT layout. Every setter here changes ONE input and calls _change(); the layout is always
+    # plan_layout() of the inputs (see its docstring for the rules), so the order of these calls doesn't matter.
+    # Each returns None, or a short message when the layout departs from what was asked for (or returns to it).
+    # ------------------------------------------------------------------
+    def _change(self, **changes: Any) -> str | None:
+        """
+        Apply one change to the plan inputs and re-plan from scratch. Raises ValueError, with nothing modified, if
+        the result can't be planned. Returns a short message when the layout now departs from what was asked for
+        in a way it didn't before -- or has gone back to what was asked for -- otherwise None.
+        """
+        inputs = replace(self._inputs, **changes)
+        layout = plan_layout(inputs)  # may raise: nothing below has run, so nothing has changed
+        note = describe_layout(inputs, layout)
+        if note == self._note:
+            message = None
+        elif note is not None:
+            message = note
+        elif inputs.sweep is None:
+            message = f"Span restored to the requested {layout.sample_rate:.0f} Hz"
+        else:
+            message = (
+                f"Sweep restored to the original plan: {layout.num_segments} segment(s) of "
+                f"{layout.sample_rate:.0f} Hz"
+            )
+        self._inputs, self._layout, self._note = inputs, layout, note
+        return message
 
-    def set_sweep(self, start_hz: float, stop_hz: float, output_mode: str = "segments") -> None:
+    def set_span(self, span_hz: float) -> str | None:
+        """Single-capture span in Hz, rounded up to a preset sample rate. Ends any sweep. See plan_layout()."""
+        self._check_idle("span")
+        return self._change(span=float(span_hz), sweep=None)
+
+    def set_sweep(self, start_hz: float, stop_hz: float, output_mode: str = "segments") -> str | None:
         """
         Configure a multi-segment sweep from start_hz to stop_hz, for spans wider than any single preset sample
-        rate can capture in one block. Compares the fewest-segments baseline against one preset tier finer and
-        keeps whichever leaves a smaller gap between the requested span and the actual captured bandwidth (see
-        choose_sweep_segmentation()), retunes between segments, and
-        either emits each segment separately (output_mode="segments", the default -- closer to how a normal
-        swept-tuned spectrum analyzer behaves) or stitches them into one fixed-length composite spectrum per
-        full sweep cycle (output_mode="composite").
+        rate can capture in one block (and usable for any span: one segment is just a single capture). The
+        segments are planned by choose_sweep_segmentation() -- fewest segments, or one preset tier finer if that
+        fits the span better -- restricted, while auto-couple is on, to the sample rates at which the RBW is
+        achievable (see plan_layout()). The sweep retunes between segments and either emits each segment
+        separately (output_mode="segments", the default -- closer to how a normal swept-tuned spectrum analyzer
+        behaves) or stitches them into one fixed-length composite spectrum per full sweep cycle
+        (output_mode="composite").
 
-        Call set_rbw() afterwards, same ordering requirement as set_span(). Query num_segments, segment_span_hz,
-        and (for composite mode) composite_size after both calls to size things on your side before start() --
-        all three are pure functions of current settings and need no running worker.
+        set_rbw() may come before or after this; the layout is the same either way. Query num_segments,
+        segment_span_hz, fft_size and (for composite mode) composite_size after both, to size things on your side
+        before start() -- all of them are pure functions of the current settings and need no running worker.
 
         Segments mode: each data_queue item is one full captured segment (freqs, power, timestamp, port_in_use),
         the same 4-tuple shape as always -- including a small amount of overlap at segment edges if the chosen
@@ -1345,131 +1350,48 @@ class SoapyReceiverProcess:
             raise ValueError("stop_hz must be greater than start_hz")
         if output_mode not in ("segments", "composite"):
             raise ValueError("output_mode must be 'segments' or 'composite'")
-
-        total_span = stop_hz - start_hz
-        num_segments, segment_span_nominal, sample_rate = choose_sweep_segmentation(
-            total_span, self._preset_sample_rates
-        )
-
-        self._sweep_active = True
-        self._sweep_start_hz = start_hz
-        self._sweep_stop_hz = stop_hz
-        self._num_segments = num_segments
-        self._segment_span_nominal_hz = segment_span_nominal
-        self._sweep_output_mode = output_mode
-        self._span = sample_rate
-        self._sample_rate = sample_rate
+        return self._change(sweep=(float(start_hz), float(stop_hz)), output_mode=output_mode)
 
     def set_rbw(self, rbw_hz: float) -> str | None:
-        """
-        Set the resolution bandwidth. Returns None if the span is unchanged by this call, or a short message
-        string whenever auto-couple mode (see set_auto_couple()) changes the span as a result -- check the
-        return value (or re-read segment_span_hz) any time auto-couple might be active, since the actual
-        captured span can change on every call while it's on, not just the first time. No effect on sweep mode
-        (see set_sweep()) -- auto-couple is a single-capture-only feature.
-
-        If auto-couple is off and the requested RBW doesn't fit the current span, rather than raising, this
-        turns auto-couple on (at the default ratio) and widens the span enough to accommodate it instead,
-        returning an explanatory message -- see set_auto_couple()'s docstring for the reasoning.
-        """
+        """Resolution bandwidth in Hz. Raises ValueError, changing nothing, if it can't be had -- see plan_layout()."""
         self._check_idle("RBW")
         if rbw_hz <= 0:
             raise ValueError("rbw_hz must be > 0")
+        return self._change(rbw=float(rbw_hz))
 
-        if self._auto_couple_enabled and not self._sweep_active:
-            old_span = self._sample_rate
-            self._apply_auto_couple(rbw_hz)
-            fft_size = calculate_fft_size(rbw_hz, self._sample_rate, self._kaiser_beta, max_fft_size=self._max_fft_size)
-            self._rbw = float(rbw_hz)
-            self._fft_size = fft_size
-            if self._sample_rate != old_span:
-                return f"Span auto-coupled to {self._sample_rate:.0f} Hz"
-            return None
-
-        try:
-            fft_size = calculate_fft_size(rbw_hz, self._sample_rate, self._kaiser_beta, max_fft_size=self._max_fft_size)
-        except ValueError:
-            if self._sweep_active:
-                raise  # auto-couple doesn't apply during a sweep; surface the original error as before
-            self._auto_couple_enabled = True
-            self._apply_auto_couple(rbw_hz)
-            fft_size = calculate_fft_size(rbw_hz, self._sample_rate, self._kaiser_beta, max_fft_size=self._max_fft_size)
-            self._rbw = float(rbw_hz)
-            self._fft_size = fft_size
-            return (
-                f"RBW set too low for span; span/RBW auto-coupling enabled "
-                f"(span now {self._sample_rate:.0f} Hz)"
-            )
-
-        self._rbw = float(rbw_hz)
-        self._fft_size = fft_size
-        return None
-
-    def _apply_auto_couple(self, rbw_hz: float) -> None:
-        """Set span/sample_rate from rbw_hz * the auto-couple ratio, clamped to the available presets."""
-        presets = sorted(self._preset_sample_rates)
-        ideal_span = min(rbw_hz * self._auto_couple_ratio, presets[-1])
-        self._sample_rate = choose_sample_rate_for_span(ideal_span, presets)
-        self._span = self._sample_rate
-
-    def set_auto_couple(self, enabled: bool, ratio: float = DEFAULT_SPAN_RBW_RATIO) -> None:
+    def set_auto_couple(self, enabled: bool) -> str | None:
         """
-        Enable/disable span/RBW auto-coupling for single-capture mode, mirroring how a real spectrum analyzer
-        couples span and RBW by a ratio (default 100:1, matching the industry-standard convention -- see
-        DEFAULT_SPAN_RBW_RATIO). While enabled, every set_rbw() call recalculates the span as
-        rbw_hz * ratio (clamped to the largest available preset) rather than using whatever set_span() last
-        specified -- span becomes a function of RBW, not an independently-set value, for as long as this stays
-        enabled. Calling set_span() directly turns this back off, handing manual control of span back to you.
-
-        Has no effect while a sweep is configured (see set_sweep()) -- deliberately out of scope, since what
-        "auto-couple the span" would even mean across multiple segments isn't well-defined.
-
-        ratio must be > 0. There's no enforced upper/lower bound beyond that, but an extreme ratio can still
-        leave an RBW unachievable even after coupling (e.g. if it implies an ideal span narrower than the
-        smallest preset by so much that the resulting fft_size exceeds MAX_FFT_SIZE) -- set_rbw() still raises
-        in that residual case rather than silently producing something wrong.
+        Auto-couple on (the default) or off. On: an RBW the requested span can't have narrows the span as little as
+        possible (a sweep is re-planned with more segments instead, keeping the span) and comes back automatically
+        when the RBW allows. Off: nothing is adjusted and such an RBW raises ValueError. See plan_layout().
+        Setting the span does not switch this off. (Earlier versions coupled span to RBW x a ratio, which collapsed
+        a wide span to a tiny one for a fine RBW; that mode has been removed.)
         """
         self._check_idle("auto-couple")
-        if ratio <= 0:
-            raise ValueError("ratio must be > 0")
-        self._auto_couple_enabled = enabled
-        self._auto_couple_ratio = float(ratio)
+        return self._change(auto_couple=bool(enabled))
 
-    def set_preset_sample_rates(self, rates: list[float]) -> None:
+    def set_preset_sample_rates(self, rates: list[float]) -> str | None:
+        """The sample rates your device can really do, in Hz -- see the comment at DEFAULT_PRESET_SAMPLE_RATES."""
         self._check_idle("preset sample rates")
-        self._preset_sample_rates = sorted(rates)
+        presets = tuple(sorted(float(r) for r in rates))
+        if not presets or presets[0] <= 0:
+            raise ValueError("preset sample rates must be a non-empty list of positive rates")
+        return self._change(presets=presets)
 
     def set_kaiser_beta(self, beta: float) -> str | None:
-        """Set the Kaiser window beta and recompute the FFT size for the current RBW. Returns whatever
-        set_rbw() returns (see its docstring) -- None normally, or a message if this change pushed auto-couple
-        into adjusting the span."""
+        """Kaiser window beta: higher gives lower sidelobes and a wider main lobe, so needs a bigger FFT for an RBW."""
         self._check_idle("Kaiser beta")
-        old_beta = self._kaiser_beta
-        self._kaiser_beta = float(beta)
-        try:
-            return self.set_rbw(self._rbw)
-        except ValueError:
-            self._kaiser_beta = old_beta
-            raise
+        return self._change(beta=float(beta))
 
     def set_max_fft_size(self, max_fft_size: int) -> str | None:
         """
-        Override the ceiling calculate_fft_size() enforces (MAX_FFT_SIZE, 1,048,576 by default -- see its
-        module-level comment for the measured timing this default is based on). Raise it on capable hardware
-        for finer achievable RBW at wide spans; lower it if FFT compute time needs to stay tighter than the
-        default budget allows. Recomputes fft_size for the current RBW, same as set_kaiser_beta() -- returns
-        whatever set_rbw() returns (None normally, or a message if this pushed auto-couple into action).
+        The largest FFT allowed (MAX_FFT_SIZE, 1,048,576 by default -- see its module-level comment for the measured
+        timing behind that). Raising it allows a finer RBW at wide spans; lowering it keeps FFT compute time down.
         """
         self._check_idle("max FFT size")
         if max_fft_size < MIN_FFT_SIZE:
             raise ValueError(f"max_fft_size must be >= MIN_FFT_SIZE ({MIN_FFT_SIZE}), got {max_fft_size}")
-        old_max = self._max_fft_size
-        self._max_fft_size = int(max_fft_size)
-        try:
-            return self.set_rbw(self._rbw)
-        except ValueError:
-            self._max_fft_size = old_max
-            raise
+        return self._change(max_fft_size=int(max_fft_size))
 
     def set_rx_gain(self, gain_db: float | None, stage: str | None = None) -> None:
         """
@@ -1558,9 +1480,8 @@ class SoapyReceiverProcess:
 
         LimeSuite documents the valid range as 0-100% of the sample rate, and exceeding it does not fail cleanly --
         it leaves the datapath returning all-zero samples (-400 dB spectra). The worker therefore clamps to the
-        ACTUAL sample rate, which can differ from the requested one (see _reconcile_actual_sample_rate()), and
-        reports when it has. Choose a margin below 100% (0.9 of segment_span_hz works well) if you don't want the
-        filter edge sitting right at the edge of the span.
+        sample rate in use, and reports when it has. Choose a margin below 100% (0.9 of segment_span_hz works
+        well) if you don't want the filter edge sitting right at the edge of the span.
         """
         self._check_idle("GFIR LPF bandwidth")
         if bandwidth_hz is not None and bandwidth_hz < 0:
@@ -1584,7 +1505,7 @@ class SoapyReceiverProcess:
         """Safe to call while running -- sent to the worker process, applied at the top of its next
         acquisition-block iteration, same timing/semantics as soapy_receiver.SoapySDRReceiver. Has no effect
         (logged, not raised) while a sweep is configured -- see set_sweep()."""
-        if self._sweep_active:
+        if self._inputs.sweep is not None:
             logger.warning("set_center_frequency() has no effect while a sweep is configured (see set_sweep())")
             return
         self._center_freq = float(freq_hz)
@@ -1595,7 +1516,7 @@ class SoapyReceiverProcess:
     def num_segments(self) -> int:
         """Number of segments a configured sweep splits into; 1 outside of sweep mode. Pure function of
         current settings -- safe to query before start()."""
-        return self._num_segments
+        return self._layout.num_segments
 
     @property
     def segment_span_hz(self) -> float:
@@ -1605,7 +1526,7 @@ class SoapyReceiverProcess:
         enabled, to get the current actual span -- set_rbw()'s return value already tells you when it changed,
         but this always reflects the current value regardless, including on calls where nothing changed.
         """
-        return self._sample_rate
+        return self._layout.sample_rate
 
     @property
     def composite_size(self) -> int:
@@ -1624,9 +1545,9 @@ class SoapyReceiverProcess:
         Pure function of current settings -- safe to query before start(), so you can size a display buffer
         ahead of time regardless of which mode you're using.
         """
-        segment_span_nominal = self._segment_span_nominal_hz or self._sample_rate
-        crop_bins = compute_segment_crop_bins(self._fft_size, self._sample_rate, segment_span_nominal)
-        return compute_composite_size(self._fft_size, self._num_segments, crop_bins)
+        layout = self._layout
+        crop_bins = compute_segment_crop_bins(layout.fft_size, layout.sample_rate, layout.segment_span_nominal_hz)
+        return compute_composite_size(layout.fft_size, layout.num_segments, crop_bins)
 
     @property
     def composite_frequency_range_hz(self) -> tuple[float, float] | None:
@@ -1643,23 +1564,22 @@ class SoapyReceiverProcess:
         FFT runs from exactly -sample_rate/2 up to +sample_rate/2 - bin_spacing (one bin short), since there's
         one more negative-frequency bin than positive by convention -- confirmed empirically, not just derived.
         """
-        if not self._sweep_active or self._segment_span_nominal_hz is None:
+        if self._inputs.sweep is None:
             return None
-        bin_spacing = self._sample_rate / self._fft_size
-        half_excess_hz = (self._sample_rate - self._segment_span_nominal_hz) / 2.0
-        return (
-            self._sweep_start_hz - half_excess_hz,
-            self._sweep_stop_hz + half_excess_hz - bin_spacing,
-        )
+        start_hz, stop_hz = self._inputs.sweep
+        layout = self._layout
+        bin_spacing = layout.sample_rate / layout.fft_size
+        half_excess_hz = (layout.sample_rate - layout.segment_span_nominal_hz) / 2.0
+        return (start_hz - half_excess_hz, stop_hz + half_excess_hz - bin_spacing)
 
     @property
     def segment_centers_hz(self) -> list[float]:
         """Center frequency of each segment in a configured sweep; [center_freq] outside of sweep mode."""
-        if not self._sweep_active or self._segment_span_nominal_hz is None:
+        if self._inputs.sweep is None:
             return [self._center_freq]
-        return [
-            self._sweep_start_hz + self._segment_span_nominal_hz * (i + 0.5) for i in range(self._num_segments)
-        ]
+        start_hz = self._inputs.sweep[0]
+        nominal_hz = self._layout.segment_span_nominal_hz
+        return [start_hz + nominal_hz * (i + 0.5) for i in range(self._layout.num_segments)]
 
     def set_amplitude_calibration(self, freqs_hz: np.ndarray, offsets_db: np.ndarray) -> None:
         """
@@ -1716,28 +1636,28 @@ class SoapyReceiverProcess:
             "port_in_use": self._port_in_use,
             "tx_channel": self._tx_channel,
             "center_freq": self._center_freq,
-            "sweep_active": self._sweep_active,
-            "sweep_start_hz": self._sweep_start_hz,
-            "sweep_stop_hz": self._sweep_stop_hz,
-            "num_segments": self._num_segments,
-            "segment_span_nominal_hz": self._segment_span_nominal_hz,
-            "sweep_output_mode": self._sweep_output_mode,
-            "sample_rate": self._sample_rate,
+            "sweep_active": self._inputs.sweep is not None,
+            "sweep_start_hz": self._inputs.sweep[0] if self._inputs.sweep else None,
+            "sweep_stop_hz": self._inputs.sweep[1] if self._inputs.sweep else None,
+            "num_segments": self._layout.num_segments,
+            "segment_span_nominal_hz": self._layout.segment_span_nominal_hz,
+            "sweep_output_mode": self._inputs.output_mode,
+            "sample_rate": self._layout.sample_rate,
             "bandwidth": self._bandwidth,
             "rx_gain": self._rx_gain,
             "rx_agc": self._rx_agc,
             "rx_stage_gains": dict(self._rx_stage_gains),
             "antenna": self._antenna,
-            "fft_size": self._fft_size,
+            "fft_size": self._layout.fft_size,
             "dc_offset_mode": self._dc_offset_mode,
             "iq_balance_removal": self._iq_balance_removal,
             "auto_calibrate": self._auto_calibrate,
             "gfir_lpf_bandwidth": self._gfir_lpf_bandwidth,
             "oversampling": self._oversampling,
             "tuning_offset_hz": self._tuning_offset_hz,
-            "kaiser_beta": self._kaiser_beta,
-            "rbw": self._rbw,
-            "max_fft_size": self._max_fft_size,
+            "kaiser_beta": self._inputs.beta,
+            "rbw": self._inputs.rbw,
+            "max_fft_size": self._inputs.max_fft_size,
             "cal_freqs_hz": self._cal_freqs_hz,
             "cal_offsets_db": self._cal_offsets_db,
         }
@@ -1765,13 +1685,35 @@ class SoapyReceiverProcess:
         self._stop_event.set()
 
     def wait(self, timeout: float | None = None) -> bool:
-        """Block until the worker process has fully exited (device closed). Also joins the OS process itself
-        once the exit event fires, so no zombie process is left behind."""
+        """
+        Block until the worker process has fully exited (device closed), joining the OS process itself so no
+        zombie is left behind.
+
+        Anything still sitting in data_queue or calibration_queue when the worker stops is DISCARDED here. That is
+        not optional housekeeping: a multiprocessing.Queue child cannot exit while it still holds data it hasn't
+        managed to flush into the pipe, and spectra are far larger than the pipe buffer, so unless the reading side
+        keeps draining, the worker hangs at exit (and previously made this call stall for its full 5 s join timeout
+        every time, leaving the old worker alive beside the next one and its stale spectra at the head of the next
+        run's queue). Read whatever you need before calling stop(). event_queue is left alone.
+        """
         finished = self._finished_event.wait(timeout)
         if finished and self._process is not None:
-            self._process.join(timeout=5.0)
+            deadline = time.monotonic() + 5.0
+            while self._process.is_alive() and time.monotonic() < deadline:
+                self._discard_queued_data()
+                self._process.join(timeout=0.02)
+            self._discard_queued_data()  # whatever the worker flushed on its way out
             self._active = False
         return finished
+
+    def _discard_queued_data(self) -> None:
+        """Throw away every spectrum currently readable from data_queue and calibration_queue."""
+        for data_queue in (self.data_queue, self.calibration_queue):
+            try:
+                while True:
+                    data_queue.get_nowait()
+            except queue.Empty:
+                pass
 
     def shutdown(self, timeout: float = 5.0) -> None:
         """
@@ -1783,7 +1725,7 @@ class SoapyReceiverProcess:
         or if the receiver is already stopped; does nothing harmful in either case.
         """
         self.stop()
-        if self.wait(timeout=timeout):
+        if self.wait(timeout=timeout) and not (self._process is not None and self._process.is_alive()):
             return
         if self._process is not None and self._process.is_alive():
             logger.warning("Worker process did not stop within %.1fs; terminating it forcibly", timeout)
@@ -1819,4 +1761,4 @@ class SoapyReceiverProcess:
         Purely a parent-side computed value; safe to read at any time, including before start() is ever called,
         since it never depends on the worker process being alive.
         """
-        return self._fft_size
+        return self._layout.fft_size

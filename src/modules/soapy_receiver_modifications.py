@@ -13,80 +13,7 @@ from PySide6.QtCore import QElapsedTimer
 from modules.utility import Calc
 # ----------------------------------------------------------------------------------------------------------------
 
-# ----------------------------------------------------------------------------------------------------------------
-
-    # def _run_single_loop(self, fft_size: int, window: np.ndarray, read_buf: np.ndarray, sample_rate: float) -> None:
-    #     """Ordinary single-frequency acquisition: one capture per iteration at self._s["center_freq"], which
-    #     may change live between iterations (see set_center_frequency())."""
-        
-    #     center_freq = self._s["center_freq"]
-    #     freqs = np.fft.fftshift(np.fft.fftfreq(fft_size, d=1.0 / sample_rate)) + center_freq
-    #     freqs = freqs.astype(np.float64)
-
-    #     # set-up for averaging
-    #     running_sum = np.zeros(fft_size, dtype=np.float32)
-    #     counter = 0
-        
-    #     info_count = 0
-    #     update_nS = 50 * 1e6
-    #     ref_nS = time.perf_counter_ns()  # lower overhead than a QElapsedTimer
-    #     #
-    #     # Allocate SIMD-aligned memory buffers
-    #     fft_input = pyfftw.empty_aligned(fft_size, dtype='complex64')
-    #     fft_output = pyfftw.empty_aligned(fft_size, dtype='complex64')
-
-    #     # Create a re-usable FFT plan
-    #     # 'FFTW_MEASURE' spends a few seconds upfront to find the fastest algorithm for the CPU
-    #     logging.info("Planning FFT... may take a few seconds...")
-
-    #     fft_object = pyfftw.FFTW(fft_input, fft_output, direction='FFTW_FORWARD', flags=('FFTW_MEASURE',), threads=1)
-    #     # Match threads to CPU's physical core count
-        
-    #     while not self._stop_event.is_set():
-    #         self._drain_commands()
-
-    #         if self._s["center_freq"] != center_freq:
-    #             center_freq = self._s["center_freq"]
-    #             freqs = np.fft.fftshift(np.fft.fftfreq(fft_size, d=1.0 / sample_rate)) + center_freq
-    #             freqs = freqs.astype(np.float64)
-                
-    #             # reset the averaging
-    #             running_sum.fill(0.0)
-    #             counter = 0
-    #             #
-
-    #         if self._device is None or self._rx_stream is None:
-    #             time.sleep(IDLE_POLL_INTERVAL_S)
-    #             continue
-
-    #         power = self._capture_block(fft_object, fft_input, fft_output, fft_size, window, read_buf)
-    #         if power is None:
-    #             logging.info("power is None")
-    #             continue
-            
-    #         cal_freqs = self._s.get("cal_freqs_hz")
-    #         cal_offsets = self._s.get("cal_offsets_db")
-    #         if cal_freqs is not None and cal_offsets is not None:
-    #             power = power - np.interp(freqs, cal_freqs, cal_offsets).astype(np.float32)
-
-    #         # update the total
-    #         running_sum += power
-    #         counter += 1
-
-    #         # calculate the average and put it into the queue if a reading is due, otherwise loop
-    #         elapsed = time.perf_counter_ns() - ref_nS
-    #         if elapsed >= update_nS:  # this needs to be related or equal to 'interval'
-    #             ref_nS = time.perf_counter_ns()
-    #             info_count += 1
-    #             if info_count > 20:
-    #                 logging.info(f'{counter} measurement avg = {round(elapsed * 1e-6 / counter, 2)}mS')
-    #                 info_count = 0
-
-    #             average = running_sum / counter
-    #             self._emit(freqs, average)
-    #             running_sum.fill(0.0)
-    #             counter = 0
-    
+MIN_FFT_SIZE = 1024
 
     # ----------------------------------------------------------------------------------------------------------------
 
@@ -150,10 +77,10 @@ from modules.utility import Calc
 
                 # calculate a running average of the FFT absolute magnitude squared (not power in dB)
                 averaged_fft = running_sum / counter
-                sub_freq, sub_power = Calc.resample_spectrum(freqs, averaged_fft, is_dBm=False)
+                sub_freq, sub_power = Calc.resample_spectrum(freqs, averaged_fft)
                 
                 # convert linear power to dB
-                power = compute_power(sub_power, 1024)
+                power = compute_power(sub_power, Calc.graph_points)
                 
                 # if calibrated, convert to dBm using the calibration table
                 cal_freqs = self._s.get("cal_freqs_hz")
@@ -179,9 +106,7 @@ from modules.utility import Calc
                 if averaged_fft is None:
                     logging.info("FFT is None")
                     continue
-            
-
-    
+              
 # ----------------------------------------------------------------------------------------------------------------
 
     def _run_sweep_loop(self, fft_size: int, window: np.ndarray, read_buf: np.ndarray, sample_rate: float) -> None:
@@ -262,10 +187,6 @@ from modules.utility import Calc
 
             if output_mode == "composite" and cycle_ok and composite_power_parts and not self._stop_event.is_set():
                 self._emit(np.concatenate(composite_freqs_parts), np.concatenate(composite_power_parts))
-
-# ----------------------------------------------------------------------------------------------------------------
-  
-
 
 # ----------------------------------------------------------------------------------------------------------------
 
@@ -353,115 +274,6 @@ def compute_power(fft, fft_size):
     return powerdB.astype(np.float32)
 
 # ----------------------------------------------------------------------------------------------------------------
-
-original numpy fft single loop
-
-    def _run_single_loop(
-        self, fft_size: int, window: np.ndarray, read_buf: np.ndarray, sample_rate: float) -> None:
-        """Ordinary single-frequency acquisition: one capture per iteration at self._s["center_freq"], which
-        may change live between iterations (see set_center_frequency())."""
-        center_freq = self._s["center_freq"]
-        freqs = np.fft.fftshift(np.fft.fftfreq(fft_size, d=1.0 / sample_rate)) + center_freq
-        freqs = freqs.astype(np.float64)
-        #
-        running_sum = np.zeros(fft_size, dtype=np.float32)
-        counter = 0
-        info_count = 0
-
-        update_nS = 50 * 1e6
-        ref_nS = time.perf_counter_ns()  # lower overhead than a QElapsedTimer
-        #
-        while not self._stop_event.is_set():
-            self._drain_commands()
-
-            if self._s["center_freq"] != center_freq:
-                center_freq = self._s["center_freq"]
-                freqs = np.fft.fftshift(np.fft.fftfreq(fft_size, d=1.0 / sample_rate)) + center_freq
-                freqs = freqs.astype(np.float64)
-                
-                running_sum.fill(0.0)
-                counter = 0
-
-            if self._device is None or self._rx_stream is None:
-                time.sleep(IDLE_POLL_INTERVAL_S)
-                continue
-
-            power = self._capture_block(fft_size, window, read_buf)
-            if power is None:
-                continue
-
-            cal_freqs = self._s.get("cal_freqs_hz")
-            cal_offsets = self._s.get("cal_offsets_db")
-            if cal_freqs is not None and cal_offsets is not None:
-                power = power - np.interp(freqs, cal_freqs, cal_offsets).astype(np.float32)
-
-            #
-            running_sum += power
-            counter += 1
-            elapsed = time.perf_counter_ns() - ref_nS
-            if elapsed >= update_nS:  # this needs to be related or equal to 'interval'
-                ref_nS = time.perf_counter_ns()
-                info_count += 1
-                if info_count > 20:
-                    logging.info(f'{counter} measurement avg = {round(elapsed * 1e-6 / counter, 2)}mS')
-                    info_count = 0
-                average = running_sum / counter
-                self._emit(freqs, average)
-                running_sum.fill(0.0)
-                counter = 0
-
-# ----------------------------------------------------------------------------------------------------------------
-# pyfftw example
-
-import numpy as np
-import pyfftw
-
-# 1. Initialization and Parameter Setup
-fft_size = 2048                # Must be a power of 2 for optimal speed
-sample_rate = 10e6             # 10 MSps from LimeSDR
-
-# 2. Allocate SIMD-aligned memory buffers
-# LimeSDR streams complex data (I + jQ)
-fft_input = pyfftw.empty_aligned(fft_size, dtype='complex64')
-fft_output = pyfftw.empty_aligned(fft_size, dtype='complex64')
-
-# 3. Create a re-usable FFT plan
-# 'FFTW_MEASURE' spends a few seconds upfront to find the fastest algorithm for your CPU
-logging.info("Planning FFT... may take a few seconds...")
-
-fft_object = pyfftw.FFTW(fft_input, fft_output, direction='FFTW_FORWARD', flags=('FFTW_MEASURE',), threads=4)
-# Match threads to CPU's physical core count
-
-# 4. Generate a window function (e.g., Hann) to prevent spectral leakage
-window = pyfftw.interfaces.numpy_fft.fftshift(np.hanning(fft_size).astype('float32'))
-
-# --- SDR STREAMING LOOP EXAMPLE ---
-# Assume `sdr` is your initialized LimeSDR object
-try:
-    while True:
-        # A. Receive raw IQ samples from the LimeSDR buffer
-        # Ensure your SDR API reads exactly `fft_size` into a temporary numpy array
-        raw_iq_samples = sdr.read_samples(fft_size) 
-        
-        # B. Apply window and inject data directly into the aligned input buffer
-        # The [:] syntax copies the data into the already allocated aligned memory
-        fft_input[:] = raw_iq_samples * window
-        
-        # C. Execute the pre-planned FFT (highly optimized C/Assembly level)
-        fft_object()
-        
-        # D. Convert complex output to Power Spectral Density (dB)
-        # Shift frequencies so DC (0 Hz) is in the middle
-        shifted_output = np.fft.fftshift(fft_output)
-        
-        # Calculate magnitude squared, normalize, and convert to dB scale
-        psd_db = 10 * np.log10(np.abs(shifted_output)**2 / fft_size)
-        
-        # E. Push `psd_db` to your UI/Visualization Queue (e.g., PyQtGraph or Matplotlib)
-        # update_spectrum_plot(psd_db)
-
-except KeyboardInterrupt:
-    print("Streaming stopped.")
  
 
  
