@@ -227,6 +227,7 @@ def resource_path(filename: str) -> str:
 
 class Keypad:
     def __init__(self, dialog, one_button: bool = False):
+        self._VALID_RBW = [200, 1000, 3000, 10000, 30000, 100000, 300000, 600000, 850000]
         self.dialog = dialog
         self.one_button = one_button
         self.num_text = ''
@@ -247,9 +248,7 @@ class Keypad:
         """
         Opens the keypad modally and returns (formatted_text, value_in_hz).
         Returns None if cancelled or closed.
-        """
-        # if one_button is not None:
-        #     self.one_button = one_button
+        """        
         self._reset_state()
         if self.dialog.ui.exec() == QDialog.DialogCode.Accepted and self.freq_hz is not None:
             return (self.display_text, self.freq_hz)

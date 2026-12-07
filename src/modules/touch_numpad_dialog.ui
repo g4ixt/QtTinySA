@@ -424,9 +424,6 @@
          <bold>true</bold>
         </font>
        </property>
-       <property name="styleSheet">
-        <string notr="true">background-color: rgb(255, 255, 127);</string>
-       </property>
        <property name="frameShape">
         <enum>QFrame::Shape::Box</enum>
        </property>

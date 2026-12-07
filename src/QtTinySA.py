@@ -1525,9 +1525,11 @@ class Analyser(QtCore.QObject):
     def points_changed(self):
         if self.ui.points_auto.isChecked():
             self.ui.points_box.setEnabled(False)
-            self.ui.rbw_box.setEnabled(True)
+            self.ui.rbw_auto.setEnabled(True)
+            self.ui.points_auto.setText("Auto Points")
         else:
             self.ui.points_box.setEnabled(True)
+            self.ui.points_auto.setText("Man Points")
         self.setting_change()
 
     def memChanged(self):
@@ -2433,8 +2435,9 @@ def main():
     app = QApplication.instance()
     if not app:
         app = QApplication([])
+    app.setStyle("Fusion")
     app.setApplicationName('QtTinySA')
-    app.setApplicationVersion(' v2.1._06_12')
+    app.setApplicationVersion(' v2.1._07_12')
     logging.info(f'{app.applicationName()} {app.applicationVersion()}')
 
     # pyqtgraph custom exporters
