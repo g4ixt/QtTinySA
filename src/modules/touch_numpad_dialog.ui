@@ -449,7 +449,7 @@
  <connections/>
  <buttongroups>
   <buttongroup name="unitGroup"/>
-  <buttongroup name="numberGroup"/>
   <buttongroup name="controlGroup"/>
+  <buttongroup name="numberGroup"/>
  </buttongroups>
 </ui>

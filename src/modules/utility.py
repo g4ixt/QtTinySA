@@ -48,6 +48,14 @@ class Calc():
         return suffix[index], multiple[index]
 
     @staticmethod
+    def freq_from_string(freq_str):
+        freq_tuple = freq_str.partition(' ')
+        num = int(freq_tuple[0] or '0')
+        unit = freq_tuple[2] or 'kHz'
+        freq_hz = int(num * FREQ_UNIT[unit])
+        return freq_hz
+
+    @staticmethod
     def maxMin(frequencies, levels, limits):  # finds the signal max/min (indexes) for setting markers
         maskFreq = limits[0]
         high = limits[1]
@@ -321,3 +329,5 @@ class Keypad:
             return True
         except ValueError:
             return False
+
+

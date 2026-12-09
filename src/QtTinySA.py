@@ -331,7 +331,8 @@ class ApplicationController(QtCore.QObject):
         
         # Waterfall signals
         self.ui.waterfall_size.valueChanged.connect(self.set_wf_height)
-        self.ui.wf_2D.stateChanged.connect(self.set_wf_format)
+        self.ui.wf_2D.clicked.connect(self.set_wf_format)
+        self.ui.wf_on.clicked.connect(self._wf_on_clicked)
 
         # hardware signals
         self.hardware.signals.progress.connect(self.time_path_indicator)
@@ -363,6 +364,12 @@ class ApplicationController(QtCore.QObject):
         self.kaiser_value_changed(self.dialogs.sdr_settings.ui.sdr_kaiser.value())
         self.dialogs.sdr_settings.ui.sdr_fft.valueChanged.connect(self.fft_value_changed)
         self.fft_value_changed(self.dialogs.sdr_settings.ui.sdr_fft.value())
+        
+        # restore rbw from gui field
+        self.analyser.rbw = Calc.freq_from_string(self.ui.rbw_value.text())
+        
+        # invoke 'points changed'to set GUI button after restore
+        self.analyser.points_changed()
         
         # SD card saving
         self.dialogs.file_browse.ui.download.clicked.connect(lambda: self.set_sd_file_save(True))
@@ -595,6 +602,14 @@ class ApplicationController(QtCore.QObject):
             self.set_wf_format()
             self.ui.wf_2D.setEnabled(True)
 
+    def _wf_on_clicked(self, is_on):
+        if is_on:
+            self.ui.waterfall_size.setValue(2)
+            self.ui.wf_on.setText("on")
+        else:
+            self.ui.waterfall_size.setValue(0)
+            self.ui.wf_on.setText("off")
+
     def settings_clicked(self):
         self.save_location_valid()
         self.dialogs.settings.ui.show()
@@ -658,11 +673,6 @@ class ApplicationController(QtCore.QObject):
         gui_ctrl.get(port_num).setText(description)
         gui_ctrl.get(port_num).setToolTip(tooltip)
         gui_ctrl.get(port_num).setChecked(state)
-
-    def set_box_colour(self, pen, box):
-        boxes = [self.ui.trace1, self.ui.trace2, self.ui.trace3, self.ui.trace4]
-        tint = str("background-color: '" + pen + "';")
-        boxes[box].setStyleSheet(tint)
 
     def save_location_valid(self):
         folder = self.dialogs.settings.ui.save_folder.text()
@@ -1271,19 +1281,7 @@ class Analyser(QtCore.QObject):
         # hide the playback time slider
         self.ui.vortex.hide()
         
-        # # # Touch number pads
-        # self.freq_keypad = Keypad(self.dialogs.num_pad)
-        # self.ui.start_btn.clicked.connect(self._startF_clicked)
-        # self.ui.centre_btn.clicked.connect(self._centreF_clicked)
-        # self.ui.span_btn.clicked.connect(self._spanF_clicked)
-        # self.ui.stop_btn.clicked.connect(self._stopF_clicked)
-        
-    # def _startF_clicked(self):
-    #     freq_val = self.freq_keypad.get_value()
-    #     if freq_val is not None:
-    #         text, number = freq_val
-    #         self.ui.start_freq.setValue(number / 1e6)
-    #         self.ui.start_freq.editingFinished.emit()
+        self.set_gui_colours()
 
     def setting_change(self):
         # update the database field values
@@ -1356,12 +1354,14 @@ class Analyser(QtCore.QObject):
             startF, stopF = self.freqOffset(startF, stopF)
 
         self.split_scan(startF, stopF, self.points, split)
-        self.set_gui_colours()
+        # self.set_gui_colours()
         self.set_arrays()
 
+        logging.info(f'analyser.scan: self.rbw = {self.rbw}')
+
         # start device(s) scanning
-        # self.hardware.start(self.spectra, rbw, rbw_auto, self.depth, maxF, interval, split, sdr_settings, loop=True)
-        self.hardware.start(self.spectra, self.rbw, rbw_auto, self.depth, maxF, interval, split, sdr_settings, loop=True)
+        self.hardware.start(self.spectra, self.rbw, rbw_auto, self.depth,
+                            maxF, interval, split, sdr_settings, loop=True)
         self.parent()._set_scan_button('Stop Scan')
 
     def set_gui_colours(self):
@@ -1370,7 +1370,16 @@ class Analyser(QtCore.QObject):
             spectrum.count = 0
             pen = self.data.tracecolours.tm.record(indx).value('colour')
             spectrum.set_colour(pen)
-            self.parent().set_box_colour(pen, indx)
+            self.set_box_colour(pen, indx)
+
+    def set_box_colour(self, pen, box):
+        boxes = [self.ui.trace1, self.ui.trace2, self.ui.trace3, self.ui.trace4]
+        tint = str("background-color: '" + pen + "';")
+        boxes[box].setStyleSheet(tint)
+        if boxes[box].isChecked():
+            boxes[box].setText("on")
+        else:
+            boxes[box].setText("off")
 
     def set_arrays(self):
         # set the data arrays for the monitor and waterfall
@@ -1482,32 +1491,19 @@ class Analyser(QtCore.QObject):
 
     def rbwChanged(self):
         if self.ui.rbw_auto.isChecked():  # can't calculate Points because we don't know what the RBW will be
-            # self.ui.rbw_box.setEnabled(False)
             self.ui.points_auto.setChecked(False)
             self.ui.points_auto.setEnabled(False)
         else:
-            # self.ui.rbw_box.setEnabled(True)
             self.ui.points_auto.setEnabled(True)
         self.setting_change()
-        # self.setRBW()
-
-    # def setRBW(self):
-    #     if self.ui.rbw_auto.isChecked():
-    #         rbw = 'auto'
-    #     else:
-    #         rbw = float(self.ui.rbw_box.currentText())  # ui values are discrete ones in kHz
-    #     return rbw
-
-    # def setRBW(self):
-    #     rbw = float(self.ui.rbw_box.currentText())  # ui values are discrete ones in kHz
-    #     return rbw
 
     def setPoints(self):
         if self.ui.points_auto.isChecked():
             # rbw = float(self.ui.rbw_box.currentText())
             rbw_multiplier = self.dialogs.settings.ui.rbw_x.value()
-            points_for_span = int((self.ui.span_freq.value()*1000)/(self.rbw))
+            points_for_span = int((self.ui.span_freq.value() * 1e6)/(self.rbw))
             points = points_for_span * rbw_multiplier
+            logging.info(f'raw points = {points}')
             
             # Round up to nearest power of 2, or keep existing value if already a power of 2
             self.points = 1 << (int(points) - 1).bit_length()
@@ -1520,7 +1516,7 @@ class Analyser(QtCore.QObject):
                 self.ui.points_box.setValue(self.points)
         else:
             self.points = self.ui.points_box.value()
-            logging.debug(f'setPoints: points = {self.ui.points_box.value()}')
+            logging.info(f'setPoints: points = {self.ui.points_box.value()}')
 
     def points_changed(self):
         if self.ui.points_auto.isChecked():
@@ -1891,7 +1887,7 @@ class Analyser(QtCore.QObject):
             stop = int(max(stop, self.hardware.devices[i].data_arr[0, -1]))
         self.setGraphFreq(start, stop)
 
-        self.set_gui_colours()
+        # self.set_gui_colours()
         
         # set the arrays for the signal level monitor
         self.depth = self.ui.memBox.value()
@@ -2061,7 +2057,6 @@ class Analyser(QtCore.QObject):
         self.ui.setToMkr.clicked.connect(self.setToMarker)
     
         self.ui.rbw_auto.clicked.connect(self.rbwChanged)
-        # self.ui.rbw_box.currentIndexChanged.connect(self.rbwChanged)
         self.ui.points_auto.clicked.connect(self.points_changed)
         self.ui.points_box.editingFinished.connect(self.points_changed)
     
@@ -2107,10 +2102,10 @@ class Analyser(QtCore.QObject):
         self.ui.filterBox.currentTextChanged.connect(self.set_preset_marker)
     
         # trace checkboxes
-        self.ui.trace1.stateChanged.connect(self.s0.enable)
-        self.ui.trace2.stateChanged.connect(self.s1.enable)
-        self.ui.trace3.stateChanged.connect(self.s2.enable)
-        self.ui.trace4.stateChanged.connect(self.s3.enable)
+        self.ui.trace1.clicked.connect(self._trace1_ctrl_clicked)
+        self.ui.trace2.clicked.connect(self._trace2_ctrl_clicked)
+        self.ui.trace3.clicked.connect(self._trace3_ctrl_clicked)
+        self.ui.trace4.clicked.connect(self._trace4_ctrl_clicked)
     
         # preset freqs and settings
         self.dialogs.preset_freqs.ui.addPs.clicked.connect(self.data.bands.addRow)
@@ -2163,6 +2158,34 @@ class Analyser(QtCore.QObject):
         
         # spectrum frequency span zoomed
         self.ui.graphWidget.sigXRangeChanged.connect(self.span_zoomed)
+
+    def _trace1_ctrl_clicked(self, is_checked):
+        self.s0.enable(is_checked)
+        if is_checked:
+            self.ui.trace1.setText("on")
+        else:
+            self.ui.trace1.setText("off")
+            
+    def _trace2_ctrl_clicked(self, is_checked):
+        self.s1.enable(is_checked)
+        if is_checked:
+            self.ui.trace2.setText("on")
+        else:
+            self.ui.trace2.setText("off")
+
+    def _trace3_ctrl_clicked(self, is_checked):
+        self.s2.enable(is_checked)
+        if is_checked:
+            self.ui.trace3.setText("on")
+        else:
+            self.ui.trace3.setText("off")
+
+    def _trace4_ctrl_clicked(self, is_checked):
+        self.s3.enable(is_checked)
+        if is_checked:
+            self.ui.trace4.setText("on")
+        else:
+            self.ui.trace4.setText("off")
 
     def band_changed(self):
         index = self.ui.band_box.currentIndex()

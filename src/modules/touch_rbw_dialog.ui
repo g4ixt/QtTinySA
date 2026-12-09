@@ -161,21 +161,6 @@
        </attribute>
       </widget>
      </item>
-     <item row="4" column="1">
-      <widget class="QPushButton" name="btn600">
-       <property name="font">
-        <font>
-         <pointsize>20</pointsize>
-        </font>
-       </property>
-       <property name="text">
-        <string>600</string>
-       </property>
-       <attribute name="buttonGroup">
-        <string notr="true">numberGroup</string>
-       </attribute>
-      </widget>
-     </item>
      <item row="2" column="0">
       <widget class="QPushButton" name="btn10">
        <property name="font">
@@ -259,36 +244,6 @@
        </attribute>
       </widget>
      </item>
-     <item row="4" column="2">
-      <widget class="QPushButton" name="btn850">
-       <property name="font">
-        <font>
-         <pointsize>20</pointsize>
-        </font>
-       </property>
-       <property name="text">
-        <string>850</string>
-       </property>
-       <attribute name="buttonGroup">
-        <string notr="true">numberGroup</string>
-       </attribute>
-      </widget>
-     </item>
-     <item row="4" column="0">
-      <widget class="QPushButton" name="btn1000">
-       <property name="font">
-        <font>
-         <pointsize>20</pointsize>
-        </font>
-       </property>
-       <property name="text">
-        <string>1000</string>
-       </property>
-       <attribute name="buttonGroup">
-        <string notr="true">numberGroup</string>
-       </attribute>
-      </widget>
-     </item>
      <item row="1" column="2">
       <widget class="QPushButton" name="btn3">
        <property name="font">
@@ -347,6 +302,51 @@
        </property>
       </spacer>
      </item>
+     <item row="4" column="0">
+      <widget class="QPushButton" name="btn600">
+       <property name="font">
+        <font>
+         <pointsize>20</pointsize>
+        </font>
+       </property>
+       <property name="text">
+        <string>600</string>
+       </property>
+       <attribute name="buttonGroup">
+        <string notr="true">numberGroup</string>
+       </attribute>
+      </widget>
+     </item>
+     <item row="4" column="1">
+      <widget class="QPushButton" name="btn850">
+       <property name="font">
+        <font>
+         <pointsize>20</pointsize>
+        </font>
+       </property>
+       <property name="text">
+        <string>850</string>
+       </property>
+       <attribute name="buttonGroup">
+        <string notr="true">numberGroup</string>
+       </attribute>
+      </widget>
+     </item>
+     <item row="4" column="2">
+      <widget class="QPushButton" name="btn1000">
+       <property name="font">
+        <font>
+         <pointsize>20</pointsize>
+        </font>
+       </property>
+       <property name="text">
+        <string>1000</string>
+       </property>
+       <attribute name="buttonGroup">
+        <string notr="true">numberGroup</string>
+       </attribute>
+      </widget>
+     </item>
     </layout>
    </item>
   </layout>
@@ -355,7 +355,7 @@
  <connections/>
  <buttongroups>
   <buttongroup name="unitGroup"/>
-  <buttongroup name="numberGroup"/>
   <buttongroup name="controlGroup"/>
+  <buttongroup name="numberGroup"/>
  </buttongroups>
 </ui>

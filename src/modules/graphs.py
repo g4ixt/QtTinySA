@@ -384,6 +384,7 @@ class SpectrumGraph(QObject):
         self.stopF = None
         self.points = 101
         self.ps_markers = []
+        self.pen = None
 
     def _create(self, s_widget, w_widget, h_widget, m_widget, h_pos):
         # create the main spectrum screen trace
