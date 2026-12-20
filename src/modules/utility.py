@@ -153,16 +153,20 @@ class Calc():
             out_linear = levl
     
         # Upsample if < 1,024 points, e.g., 450 tinySA points.  [should we prevent SDR FFT < 1024 to avoid upsampling?]
-        elif num_points < Calc.graph_points:
+        if num_points < Calc.graph_points:
             old_x = np.linspace(0, 1, num_points)
             new_x = np.linspace(0, 1, Calc.graph_points)
             
             out_freq = np.interp(new_x, old_x, freq)
             out_linear = np.interp(new_x, old_x, levl)
+            
+            logging.debug(f'upsample {num_points} to {Calc.graph_points}')
     
         # Downsample if > 1,024 points
         else:
             # If size is an exact Power-of-2 multiple (e.g., 16,384 SDR points)
+            
+            
             if num_points % Calc.graph_points == 0:
                 work_freq = freq
                 work_levl = levl
@@ -171,6 +175,9 @@ class Calc():
             # If size is an odd point count (e.g., 1,521 tinySA points)
             # Stretch in linear power to the next multiple of 1,024 (e.g., 2,048) before downsampling
             else:
+
+                logging.debug(f'downsample {num_points} to {Calc.graph_points}')
+
                 factor = int(np.ceil(num_points / Calc.graph_points))
                 aligned_size = factor * Calc.graph_points
                 
@@ -190,7 +197,7 @@ class Calc():
             out_freq = work_freq[flat_peak_idx]
     
         out_levl = out_linear.astype(np.float32)
-        out_freq = np.round(out_freq).astype(np.int64)  # important.  freq arrays must be int64 everywhere
+        out_freq = np.round(out_freq).astype(np.int64)  # Important: freq arrays must be int64 everywhere
     
         return out_freq, out_levl
 

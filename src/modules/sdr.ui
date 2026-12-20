@@ -274,76 +274,106 @@
     <number>2</number>
    </property>
    <layout class="QGridLayout" name="gridLayout_3">
-    <item row="8" column="1">
-     <widget class="QSpinBox" name="lime_tia_gain">
-      <property name="toolTip">
-       <string>0, 9 and 12 are the only valid values.  0dB recommended.</string>
+    <item row="13" column="1">
+     <widget class="QCheckBox" name="lime_iq_balance">
+      <property name="font">
+       <font>
+        <pointsize>12</pointsize>
+       </font>
+      </property>
+      <property name="text">
+       <string>On</string>
+      </property>
+      <property name="checked">
+       <bool>true</bool>
+      </property>
+     </widget>
+    </item>
+    <item row="3" column="1">
+     <widget class="QDoubleSpinBox" name="lime_max_rate">
+      <property name="font">
+       <font>
+        <pointsize>12</pointsize>
+       </font>
       </property>
       <property name="suffix">
-       <string>dB</string>
+       <string>MHz</string>
+      </property>
+      <property name="minimum">
+       <double>5.000000000000000</double>
       </property>
       <property name="maximum">
-       <number>12</number>
+       <double>61.439999999999998</double>
       </property>
-      <property name="singleStep">
-       <number>3</number>
-      </property>
-      <property name="stepType">
-       <enum>QAbstractSpinBox::StepType::DefaultStepType</enum>
+      <property name="value">
+       <double>61.439999999999998</double>
       </property>
      </widget>
     </item>
-    <item row="0" column="0">
-     <widget class="QLabel" name="label_3">
+    <item row="8" column="0">
+     <widget class="QLabel" name="label_24">
+      <property name="text">
+       <string>TIA Gain</string>
+      </property>
+     </widget>
+    </item>
+    <item row="12" column="1">
+     <widget class="QSpinBox" name="lime_gfir_bw">
+      <property name="suffix">
+       <string>%</string>
+      </property>
+      <property name="prefix">
+       <string>BW </string>
+      </property>
+      <property name="minimum">
+       <number>20</number>
+      </property>
+      <property name="maximum">
+       <number>90</number>
+      </property>
+      <property name="value">
+       <number>80</number>
+      </property>
+     </widget>
+    </item>
+    <item row="6" column="1">
+     <widget class="QComboBox" name="lime_rx_ant">
       <property name="font">
        <font>
         <pointsize>12</pointsize>
-        <bold>true</bold>
        </font>
-      </property>
-      <property name="text">
-       <string>LimeSDR</string>
       </property>
      </widget>
     </item>
-    <item row="9" column="0">
-     <widget class="QLabel" name="label_25">
-      <property name="text">
-       <string>PGA Gain</string>
-      </property>
-     </widget>
-    </item>
-    <item row="11" column="1">
-     <widget class="QSpinBox" name="lime_tx_gain">
-      <property name="font">
-       <font>
-        <pointsize>12</pointsize>
-       </font>
+    <item row="9" column="1">
+     <widget class="QSpinBox" name="lime_pga_gain">
+      <property name="toolTip">
+       <string>6dB is a good default</string>
       </property>
       <property name="suffix">
        <string>dB</string>
       </property>
+      <property name="minimum">
+       <number>-12</number>
+      </property>
+      <property name="maximum">
+       <number>19</number>
+      </property>
       <property name="value">
-       <number>20</number>
+       <number>6</number>
       </property>
      </widget>
     </item>
-    <item row="5" column="1">
-     <widget class="QComboBox" name="lime_dc"/>
-    </item>
-    <item row="5" column="0">
-     <widget class="QLabel" name="label_4">
+    <item row="10" column="1">
+     <widget class="QComboBox" name="lime_tx_ant">
       <property name="font">
        <font>
         <pointsize>12</pointsize>
        </font>
       </property>
-      <property name="text">
-       <string>DC removal</string>
-      </property>
      </widget>
     </item>
-    <item row="14" column="1">
+    <item row="15" column="1">
      <spacer name="verticalSpacer">
       <property name="orientation">
        <enum>Qt::Orientation::Vertical</enum>
@@ -356,36 +386,16 @@
       </property>
      </spacer>
     </item>
-    <item row="10" column="1">
-     <widget class="QComboBox" name="lime_tx_ant">
+    <item row="0" column="0">
+     <widget class="QLabel" name="label_3">
       <property name="font">
        <font>
         <pointsize>12</pointsize>
-       </font>
-      </property>
-     </widget>
-    </item>
-    <item row="11" column="0">
-     <widget class="QLabel" name="label_8">
-      <property name="font">
-       <font>
-        <pointsize>12</pointsize>
+        <bold>true</bold>
        </font>
       </property>
       <property name="text">
-       <string>Tx Gain</string>
-      </property>
-     </widget>
-    </item>
-    <item row="7" column="0">
-     <widget class="QLabel" name="label_7">
-      <property name="font">
-       <font>
-        <pointsize>12</pointsize>
-       </font>
-      </property>
-      <property name="text">
-       <string>LNA Gain</string>
+       <string>LimeSDR</string>
       </property>
      </widget>
     </item>
@@ -413,93 +423,64 @@
       </property>
      </widget>
     </item>
-    <item row="3" column="1">
-     <widget class="QDoubleSpinBox" name="lime_max_rate">
+    <item row="11" column="1">
+     <widget class="QSpinBox" name="lime_tx_gain">
       <property name="font">
        <font>
         <pointsize>12</pointsize>
        </font>
-      </property>
-      <property name="suffix">
-       <string>MHz</string>
-      </property>
-      <property name="minimum">
-       <double>5.000000000000000</double>
-      </property>
-      <property name="maximum">
-       <double>61.439999999999998</double>
-      </property>
-      <property name="value">
-       <double>61.439999999999998</double>
-      </property>
-     </widget>
-    </item>
-    <item row="9" column="1">
-     <widget class="QSpinBox" name="lime_pga_gain">
-      <property name="toolTip">
-       <string>6dB is a good default</string>
       </property>
       <property name="suffix">
        <string>dB</string>
       </property>
-      <property name="minimum">
-       <number>-12</number>
-      </property>
-      <property name="maximum">
-       <number>19</number>
-      </property>
       <property name="value">
-       <number>6</number>
-      </property>
-     </widget>
-    </item>
-    <item row="13" column="1">
-     <widget class="QCheckBox" name="lime_iq_balance">
-      <property name="font">
-       <font>
-        <pointsize>12</pointsize>
-       </font>
-      </property>
-      <property name="text">
-       <string>On</string>
-      </property>
-      <property name="checked">
-       <bool>true</bool>
-      </property>
-     </widget>
-    </item>
-    <item row="8" column="0">
-     <widget class="QLabel" name="label_24">
-      <property name="text">
-       <string>TIA Gain</string>
-      </property>
-     </widget>
-    </item>
-    <item row="6" column="1">
-     <widget class="QComboBox" name="lime_rx_ant">
-      <property name="font">
-       <font>
-        <pointsize>12</pointsize>
-       </font>
-      </property>
-     </widget>
-    </item>
-    <item row="12" column="1">
-     <widget class="QSpinBox" name="lime_gfir_bw">
-      <property name="suffix">
-       <string>%</string>
-      </property>
-      <property name="prefix">
-       <string>BW </string>
-      </property>
-      <property name="minimum">
        <number>20</number>
       </property>
-      <property name="maximum">
-       <number>90</number>
+     </widget>
+    </item>
+    <item row="11" column="0">
+     <widget class="QLabel" name="label_8">
+      <property name="font">
+       <font>
+        <pointsize>12</pointsize>
+       </font>
       </property>
-      <property name="value">
-       <number>80</number>
+      <property name="text">
+       <string>Tx Gain</string>
+      </property>
+     </widget>
+    </item>
+    <item row="7" column="0">
+     <widget class="QLabel" name="label_7">
+      <property name="font">
+       <font>
+        <pointsize>12</pointsize>
+       </font>
+      </property>
+      <property name="text">
+       <string>LNA Gain</string>
+      </property>
+     </widget>
+    </item>
+    <item row="3" column="0">
+     <widget class="QLabel" name="label_17">
+      <property name="text">
+       <string>Max Rate</string>
+      </property>
+     </widget>
+    </item>
+    <item row="5" column="1">
+     <widget class="QComboBox" name="lime_dc"/>
+    </item>
+    <item row="5" column="0">
+     <widget class="QLabel" name="label_4">
+      <property name="font">
+       <font>
+        <pointsize>12</pointsize>
+       </font>
+      </property>
+      <property name="text">
+       <string>DC removal</string>
       </property>
      </widget>
     </item>
@@ -527,6 +508,13 @@
       </property>
      </widget>
     </item>
+    <item row="13" column="0">
+     <widget class="QLabel" name="label_20">
+      <property name="text">
+       <string>IQ Balance</string>
+      </property>
+     </widget>
+    </item>
     <item row="12" column="0">
      <widget class="QCheckBox" name="lime_gfir_enable">
       <property name="layoutDirection">
@@ -537,17 +525,49 @@
       </property>
      </widget>
     </item>
-    <item row="3" column="0">
-     <widget class="QLabel" name="label_17">
-      <property name="text">
-       <string>Max Rate</string>
+    <item row="8" column="1">
+     <widget class="QSpinBox" name="lime_tia_gain">
+      <property name="toolTip">
+       <string>0, 9 and 12 are the only valid values.  0dB recommended.</string>
+      </property>
+      <property name="suffix">
+       <string>dB</string>
+      </property>
+      <property name="maximum">
+       <number>12</number>
+      </property>
+      <property name="singleStep">
+       <number>3</number>
+      </property>
+      <property name="stepType">
+       <enum>QAbstractSpinBox::StepType::DefaultStepType</enum>
       </property>
      </widget>
     </item>
-    <item row="13" column="0">
-     <widget class="QLabel" name="label_20">
+    <item row="9" column="0">
+     <widget class="QLabel" name="label_25">
       <property name="text">
-       <string>IQ Balance</string>
+       <string>PGA Gain</string>
+      </property>
+     </widget>
+    </item>
+    <item row="14" column="1">
+     <widget class="QCheckBox" name="lime_nco_offset">
+      <property name="text">
+       <string>On</string>
+      </property>
+      <property name="checked">
+       <bool>true</bool>
+      </property>
+     </widget>
+    </item>
+    <item row="14" column="0">
+     <widget class="QLabel" name="label_12">
+      <property name="toolTip">
+       <string>Use the NCO tuning offset</string>
+      </property>
+      <property name="text">
+       <string>NCO Offset</string>
       </property>
      </widget>
     </item>

@@ -93,7 +93,7 @@ class ApplicationController(QtCore.QObject):
         super().__init__()
 
         self.app = app
-        self._DB_VERSION = 212
+        self._DB_VERSION = 213
 
         self._create_ui()
         self._create_dialogs()
@@ -333,6 +333,7 @@ class ApplicationController(QtCore.QObject):
         self.ui.waterfall_size.valueChanged.connect(self.set_wf_height)
         self.ui.wf_2D.clicked.connect(self.set_wf_format)
         self.ui.wf_on.clicked.connect(self._wf_on_clicked)
+        self._wf_on_clicked(self.ui.wf_on.isChecked())
 
         # hardware signals
         self.hardware.signals.progress.connect(self.time_path_indicator)
@@ -598,6 +599,8 @@ class ApplicationController(QtCore.QObject):
             self.ui.plot_3D.hide()
             self.ui.waterfall.hide()
             self.ui.wf_2D.setEnabled(False)
+            self.ui.wf_on.setChecked(False)
+            self._wf_on_clicked(False)
         else:
             self.set_wf_format()
             self.ui.wf_2D.setEnabled(True)
@@ -1330,7 +1333,7 @@ class Analyser(QtCore.QObject):
 
         # set sweep and device-specific control values
         self.setPoints()
-        startF = self.ui.start_freq.value() * 1e6  # freq in Hz
+        startF = self.ui.start_freq.value() * 1e6  # GUI box freq are MHz
         stopF = self.ui.stop_freq.value() * 1e6
         split = self.ui.split_scan.isChecked()
         maxF = self.dialogs.settings.ui.maxFreqBox.value() * 1e6
@@ -1428,7 +1431,7 @@ class Analyser(QtCore.QObject):
         self.setting_change()
 
     def setStartFreq(self):
-        startF = self.ui.start_freq.value()  # freq in MHz
+        startF = self.ui.start_freq.value()  # GUI freq boxes are MHz
         stopF = self.ui.stop_freq.value()
         if startF > stopF:
             stopF = startF
@@ -1442,6 +1445,8 @@ class Analyser(QtCore.QObject):
         self.setting_change()
 
     def setGraphFreq(self, startF, stopF):
+        '''Sets the graph x-axis (frequency) display range.  Values are Hz'''
+        logging.info(f'setGraphFreq: start {startF} stop {stopF}')
         self.ui.graphWidget.setXRange(startF, stopF)
         span = stopF - startF
         if span != 0:
@@ -1841,7 +1846,8 @@ class Analyser(QtCore.QObject):
             self.ui.scan_button.clicked.emit()
         logging.info(f'start recording from {count} devices')
         for i in range(count):
-            points = self.spectra[i].points
+            # points = self.spectra[i].points
+            points = Calc.graph_points
             self.hardware.recorders[i].configure_array(points, i, count)
             self.hardware.recorders[i].sn = self.hardware.devices[i].sn
             self.hardware.recorders[i].id = i
@@ -1855,6 +1861,13 @@ class Analyser(QtCore.QObject):
                 self.hardware.recorders[i].recording = False
                 self.hardware.recorders[i].save_recording(folder)
         self.ui.record.setEnabled(True)
+
+        # lo_freq = self.data.bandstype.freq
+        # if lo_freq !=0 and lo_freq < self.ui.start_freq.value() * 1e6:
+        #     freq[:] = freq + lo_freq
+        # elif lo_freq !=0 and lo_freq > self.ui.start_freq.value() * 1e6:
+        #     freq[:] = lo_freq - freq
+
         
     def start_playback(self, play):
         self.stop_recording()
@@ -1942,10 +1955,12 @@ class Analyser(QtCore.QObject):
         dialog.setDirectory(folder)
         file_name = dialog.getOpenFileName(caption="Select file to load", filter="NumPy array (*.npy)")[0]
         if file_name != '':
+            self.hardware.probe_ports.stop()  # stop probing the usb ports for analyser hardware
+            self.hardware.force_disconnect()
             loader = Worker(self.hardware.load_player, file_name)
+            # #
         else:
             return
-        self.hardware.probe_ports.stop()  # stop probing the usb ports for analyser hardware
         threadpool.start(loader)
         self.ui.vortex.show()
 
@@ -1957,6 +1972,8 @@ class Analyser(QtCore.QObject):
         with QSignalBlocker(self.ui.vortex):
             self.ui.vortex.setValue(0)
         self.ui.vortex.hide()
+        self.hardware.force_disconnect(skip_files=False)
+        self.hardware.clear_all_gui_dev_info()
         self.hardware.probe_ports.start()  # start probing the usb ports for analyser hardware
 
     def read_tables(self):
@@ -2460,7 +2477,7 @@ def main():
         app = QApplication([])
     app.setStyle("Fusion")
     app.setApplicationName('QtTinySA')
-    app.setApplicationVersion(' v2.1._07_12')
+    app.setApplicationVersion(' v2.1._20_12')
     logging.info(f'{app.applicationName()} {app.applicationVersion()}')
 
     # pyqtgraph custom exporters

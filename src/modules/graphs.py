@@ -27,7 +27,8 @@ from modules.utility import Calc, resource_path
 logging.basicConfig(format="%(message)s", level=logging.INFO)
 
 # From https://github.com/Hagtronics/tinySA-Ultra-Phase-Noise
-SHAPE_FACTOR = {0.2: 3.6, 1: -0.6, 3: -0.53, 10: 0, 30: 0, 100: 0, 300: 0, 600: 0, 850: 0}
+SHAPE_FACTOR = {200: 3.6, 1000: -0.6, 3000: -0.53, 10000: 0, 30000: 0, 100000: 0,
+                300000: 0, 600000: 0, 850000: 0}
 
 # tinySA typical phase noise
 PN_AT_10MHZ = np.loadtxt(resource_path("10_baseline.txt"))
@@ -234,10 +235,13 @@ class PhaseNoiseGraph(QObject):
         '''M1 is used in max tracking mode to find the frequency and level reference of the signal to be measured'''
 
         # Noise Power is defined in 1Hz bandwidth, so calc correction factors for tinySA filter shape and rbw
-        eqnbw = SHAPE_FACTOR.get(rbw)
-        factor = 10 * np.log10(rbw * 1e3)  # correction factor from rbw to 1Hz bandwidth
+        
+        # this eqnbw is only valid for tinySA measurements
+        
+        eqnbw = SHAPE_FACTOR.get(rbw, 0)
+        factor = 10 * np.log10(rbw)  # correction factor from rbw to 1Hz bandwidth
         fStep = frequencies[1] - frequencies[0]
-        mask = int((2 * rbw * 1e3) / fStep)
+        mask = int((2 * rbw) / fStep)
 
         # calculate lsb freq point dB relative to the marker excluding nearer than 2 * rbw kHz
         lsb_delta = levels[:index-mask] - levels[index]  # array of levels referenced to the marked carrier
@@ -259,10 +263,10 @@ class PhaseNoiseGraph(QObject):
 
         # draw tinySA typical baseline phase noise on the graph
         if frequencies[0] < 100e6:
-            baseline = np.interp(freqOffset, PN_AT_10MHZ[:, 0], PN_AT_10MHZ[:, 1])
+            baseline = np.interp(usb_freq_offset, PN_AT_10MHZ[:, 0], PN_AT_10MHZ[:, 1])
         else:
-            baseline = np.interp(freqOffset, PN_AT_1152MHZ[:, 0], PN_AT_1152MHZ[:, 1])
-        self.base_noise.setData(freqOffset, baseline)
+            baseline = np.interp(usb_freq_offset, PN_AT_1152MHZ[:, 0], PN_AT_1152MHZ[:, 1])
+        self.base_noise.setData(usb_freq_offset, baseline)
 
 
 class PolarGraph(QObject):
@@ -340,7 +344,7 @@ class PolarGraph(QObject):
                 peak = max(np.max(self.amplitude), ui_widget.refdBm.value())
             else:
                 peak = np.max(self.amplitude)
-                ui_widget.refdBm.setValue(peak)
+                ui_widget.refdBm.setValue(int(peak))
             factor = 40 - peak  # correction to make the max signal amplitude read 40 units on the polar grid
             dBm = np.round(np.add(self.amplitude, factor), decimals=1)
 

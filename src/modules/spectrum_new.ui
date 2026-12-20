@@ -2062,7 +2062,7 @@
           <bool>false</bool>
          </property>
          <property name="suffix">
-          <string> scans</string>
+          <string> rows</string>
          </property>
          <property name="prefix">
           <string/>

@@ -121,7 +121,7 @@ class USBdevice(QObject):
                         self.set_gui_dev_info(device, port_num)
         
     def probe_soapy_connects(self):
-        '''soapy decices communicate using three multiprocessing queues:
+        '''soapy devices communicate using three multiprocessing queues:
             data_queue, calibration_queue, event_queue.
             There is also a command queue but that is used internally by the soapy rx process.'''
         # detect and connect soapy devices
@@ -233,6 +233,15 @@ class USBdevice(QObject):
                 self.devices.remove(device)  # delete the class instance from the list
                 break
 
+    def force_disconnect(self, skip_files=True):
+        for port in self.ports:
+            if skip_files and port.device in ['F0', 'F1', 'F2', 'F3']:
+                continue
+            else:
+                logging.info(f'disconnect {port.device}')
+                self.disconnect(port.device)
+                self.ports.remove(port)
+
     def closePort(self):
         if self.devices:
             for device in self.devices:
@@ -243,7 +252,6 @@ class USBdevice(QObject):
         sn = str(device.sn)
         description = device.name[:8]
         port = device.usbPort
-        # tooltip = device.name + '\n' + 's/n ' + sn + '\n' + port
         tooltip = device.name + '\n' + 's/n ' + sn + '\n'
         self.update_info.emit(port_num, description, tooltip, state)
 
@@ -1148,6 +1156,27 @@ class SoapySDRDevice(QObject):
     def set_lime_tsg(self):
         x = 0
 
+    def _set_lime_NCO_offset(self, sdr_settings):
+        '''using NCO offset tuning moves the DC spike out of the span & setting analogue filter helps reduce spurs'''
+        # Sample rate must have been set first
+        sample_rate = self.sdr.segment_span_hz
+    
+        # Compute safe LO offset (driver max is +/- 10 MHz)
+        if sdr_settings.get("lime_nco_offset") and sample_rate <= 18e6:
+            # Place LO 25% past the edge of the visible FFT span
+            offset = min(0.75 * sample_rate, 10e6)
+        else:
+            # Above 18-20 MSps, 10 MHz cannot clear the span; keep LO centered
+            offset = 0.0
+            logging.info('Sample rate >= 18MS/s. NCO offset set to zero since it cannot clear span')
+    
+        # Size analog LPF to cover shifted passband + 15% roll-off margin
+        req_bw = 2.0 * (abs(offset) + 0.5 * sample_rate) * 1.15
+        analogue_bw = min(max(req_bw, 4e6), 160e6)
+    
+        self.sdr.set_offset_tuning(offset)
+        self.sdr.set_bandwidth(analogue_bw)
+
     def _set_hackrf(self, sdr_settings):
         # IF_gain = sdr_settings.get("hack_if_gain")
         # BB_gain = sdr_settings.get("hack_bb_gain")
@@ -1262,11 +1291,11 @@ class SoapySDRDevice(QObject):
         # rbw must be set after the sample rate
         self.sdr.set_rbw(rbw)
         
-        # lime GFIR must be set after the sample rate
+        # lime GFIR and offset must be set after the sample rate
         if self.driver in ("lime", "limesuiteng"):
             self._set_lime_gfir(sdr_settings)
-            self.sdr.set_offset_tuning(1e6)
-      
+            self._set_lime_NCO_offset(sdr_settings)
+
         # fetch the actual sweep and FFT parameters, which are calculated after setting RBW
         # fft_size = self.sdr.fft_size
         maxl, minl, buffer = self._set_arr(depth)
@@ -1345,18 +1374,19 @@ class Recorder(QObject):
             row 0 col 0 = hardware serial num last 8 digits
             rows: 0=measurement point frequencies from col 1; row 1 onwards from col 1=dBm readings
             cols: 0=times from row 1 onwards; 1 onwards from row 1=points dBm values
-       10e6 fields in array gives ~32MB mem/file size and ~6h for 4 devices at 101 points'''
+       10e6 fields in array gives ~32MB mem/file size and ~6h for 4 tinySA-Ultra devices at 101 points'''
     def __init__(self, sigs):
         super().__init__()
         self.recording = False
         self.threadRunning = False
         self.setSignals(sigs)
-        self.data_arr = np.full((2,2), np.nan, dtype=np.float64)  # ! float32 no good: precision loss for freq > 16MHz !
+        self.data_arr = np.full((2,2), np.nan, dtype=np.float64)  # ! not float32: precision loss at freq > 16MHz !
         self.row_count = 0
         self.dev_num = 0
         self.sn = 0
         self.name = ''
         self.rec_time = 0
+        self.MAX_FIELDS = 10e6
         
     def setSignals(self, sigs):
         self.signals = WorkerSignals()
