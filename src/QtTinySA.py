@@ -69,6 +69,8 @@ threadpool.setMaxThreadCount(max(threadpool.maxThreadCount(), 12))
 
 basedir = os.path.dirname(__file__)
 
+logger = logging.getLogger(__name__)
+
 # classes ##############################################################################
 
 class ApplicationController(QtCore.QObject):
@@ -115,8 +117,7 @@ class ApplicationController(QtCore.QObject):
 
     def _create_ui(self):
         loader = CustomLoader()
-        self.ui = loader.load(
-            resource_path("spectrum_new.ui"), None)
+        self.ui = loader.load(resource_path("spectrum.ui"), None)
         self.ui.actionQuit_2.triggered.connect(self.app.instance().quit)
 
     def _create_dialogs(self):
@@ -165,9 +166,6 @@ class ApplicationController(QtCore.QObject):
         
     def _bind_comboboxes(self):
         # the spur combobox is not bound to a model so is populated directly in the controller
-    
-        # populate the rbw combobox
-        # self.ui.rbw_box.setModel(self.data.rbwtext.tm)
     
         # populate the trace comboboxes
         self.ui.t1_type.setModel(self.data.tracetext.tm)
@@ -218,10 +216,7 @@ class ApplicationController(QtCore.QObject):
         
         self.map_row_to_widget(self.data.mapped_text)
         self.data.mapped_text.dwm.setCurrentIndex(2)
-        
-        # sdr-specific
-        # self._inhibit_rbw_auto()
-    
+
     def _set_database(self):
         self.database = Database(db_file="QtTSAprefs.db", connection_name="settings",
                                  target_version=self._DB_VERSION, app_name=self.app_name,
@@ -240,7 +235,7 @@ class ApplicationController(QtCore.QObject):
                 try:
                     impex.deleteRow(False)
                     inserted, failed = self.import_preset(impex, backup_path)
-                    logging.info(f"Preset restore complete: {inserted} inserted, {failed} failed.")
+                    logger.info(f"Preset restore complete: {inserted} inserted, {failed} failed.")
                 finally:
                     del impex
 
@@ -255,19 +250,12 @@ class ApplicationController(QtCore.QObject):
         self.ui.scan_button.setText(action)
         self.ui.scan_button.setEnabled(True)
 
-    # def _inhibit_rbw_auto(self):
-    #     if self.dialogs.sdr_settings.ui.sdr_enable.isChecked(): # sdr don't have auto rbw
-    #         self.ui.rbw_auto.setChecked(False)
-    #         self.ui.rbw_auto.setEnabled(False)
-    #     else:
-    #         self.ui.rbw_auto.setEnabled(True)
-
     def map_row_to_widget(self, model):
         """The data model table contains GUI field names in rows with the current value
            in the column set here using setCurrentIndex.  The gui field names are only used here."""
     
         if not model.tm.select():
-            logging.error(f'Failed to set mappings: 'f'{model.tm.lastError().text()}')
+            logger.error(f'Failed to set mappings: 'f'{model.tm.lastError().text()}')
             return
     
         model.dwm.setOrientation(QtCore.Qt.Vertical)
@@ -295,11 +283,10 @@ class ApplicationController(QtCore.QObject):
         self.ui.graphWidget.setLabel('left', 'Signal level', units='dBm')
 
         # # pyqtgraph settings for the waterfall and histogram display
-        # self.ui.waterfall.setDefaultPadding(padding=0.005)
         self.ui.waterfall.setDefaultPadding(padding=0.016)
-        self.ui.waterfall.getPlotItem().hideAxis('bottom')
+        # self.ui.waterfall.getPlotItem().hideAxis('bottom')
         self.ui.waterfall.setLabel('left', '.', **{'color': '#FFF', 'font-size': '2pt'})
-        # self.ui.waterfall.getPlotItem().hideAxis('left')
+        self.ui.waterfall.getPlotItem().hideAxis('left')
         self.ui.waterfall.invertY(True)
 
         self.ui.histogram.setDefaultPadding(padding=0)
@@ -398,7 +385,8 @@ class ApplicationController(QtCore.QObject):
         
         self.database.close()
         self.app.closeAllWindows()
-        logging.info('QtTinySA Closed')
+        logger.info('QtTinySA Closed')
+
 
     def _run_on_start(self):
         self.auto_run_timer.stop()
@@ -425,7 +413,6 @@ class ApplicationController(QtCore.QObject):
                           'Critical')
             return
     
-        # bands.set_filter_to(True, record.value('preset'))
         bands.set_filter('preset = "' + record.value('preset') + '"')
         bands.deleteRow(False)
     
@@ -505,16 +492,15 @@ class ApplicationController(QtCore.QObject):
         freq_val = self.rbw_keypad.get_value()
         if freq_val is not None:
             text, number = freq_val
-            logging.info(f'rbw {freq_val}')
+            logger.info(f'rbw {freq_val}')
             self.ui.rbw_value.setText(text)
             self.analyser.rbw = number
             self.analyser.rbwChanged()
 
-    
     def import_data(self, model):
         file_name = QFileDialog.getOpenFileName(caption="Open File", filter="Comma Separated Values (*.csv)")[0]
     
-        logging.info(f'importing data from {file_name}')
+        logger.info(f'importing data from {file_name}')
     
         if file_name != '':
             self.import_preset(model, file_name)
@@ -539,7 +525,7 @@ class ApplicationController(QtCore.QObject):
                             # the relation lookup failed so the whole row must be discarded
                             valid_row = False
                             skipped += 1
-                            logging.warning(f'{key} at line {reader.line_num} was skipped')
+                            logger.warning(f'{key} at line {reader.line_num} was skipped')
                             break
 
                     # substitute 'frequency' in the header for our 'startF'
@@ -549,7 +535,7 @@ class ApplicationController(QtCore.QObject):
                             value = str(float(value) / 1e3)
                         except ValueError:
                             valid_row = False
-                            logging.warning(f'invalid frequency for line {reader.line_num}')
+                            logger.warning(f'invalid frequency for line {reader.line_num}')
                             break
 
                     # An ID column value must be discarded because it's the primary key here
@@ -562,9 +548,9 @@ class ApplicationController(QtCore.QObject):
         inserted, failed = model.import_records(records_to_import)
 
         if inserted != 0:
-            logging.info(f'imported {inserted} frequency presets')
+            logger.info(f'imported {inserted} frequency presets')
         if failed != 0:
-            logging.info(f'import failed for {failed} duplicates or unknown type')
+            logger.info(f'import failed for {failed} duplicates or unknown type')
         
         return inserted, failed + skipped
     
@@ -573,15 +559,15 @@ class ApplicationController(QtCore.QObject):
         if self.ui.wf_2D.isChecked():
             self.ui.plot_3D.hide()
             self.ui.waterfall.show()
-
+    
             # set the display_frame stretch, which is 'units' of total vertical space rows can expand in
-            self.ui.display_frame.layout().setRowStretch(0, 9 - wf_size)  # index 0 = row 0 = graphWidget
+            self.ui.display_frame.layout().setRowStretch(0, 100 - wf_size)  # index 0 = row 0 = graphWidget
             self.ui.display_frame.layout().setRowStretch(1, 0)  # index 1 = row 1 = plot_3D
             self.ui.display_frame.layout().setRowStretch(2, wf_size)  # index 2 = row 2 = waterfall
         else:
             self.ui.plot_3D.show()
             self.ui.waterfall.hide()
-            self.ui.display_frame.layout().setRowStretch(0, 9 - wf_size)
+            self.ui.display_frame.layout().setRowStretch(0, 100 - wf_size)
             self.ui.display_frame.layout().setRowStretch(1, wf_size)
             self.ui.display_frame.layout().setRowStretch(2, 0)
     
@@ -589,7 +575,7 @@ class ApplicationController(QtCore.QObject):
         '''changing height sends the widget Resize signal; this is intercepted by the ResizeEventFilter
            in the graphs.py module which then calls on_widget_resized() to set the 3D aspect ratio'''
         wf_size = self.ui.waterfall_size.value()
-        if wf_size == 9:
+        if wf_size == 100:
             self.ui.graphWidget.hide()
             self.set_wf_format()
         else:
@@ -607,7 +593,7 @@ class ApplicationController(QtCore.QObject):
 
     def _wf_on_clicked(self, is_on):
         if is_on:
-            self.ui.waterfall_size.setValue(2)
+            self.ui.waterfall_size.setValue(20)
             self.ui.wf_on.setText("on")
         else:
             self.ui.waterfall_size.setValue(0)
@@ -628,9 +614,6 @@ class ApplicationController(QtCore.QObject):
         self.analyser.limits.best.visible(self.dialogs.settings.ui.neg25Line.isChecked())
         self.analyser.limits.maximum.visible(self.dialogs.settings.ui.zeroLine.isChecked())
         self.analyser.limits.damage.visible(self.dialogs.settings.ui.plus6Line.isChecked())
-
-        # if self.ui.presetMarker.isChecked():
-        #     self.set_preset_marker()
             
         if self.dialogs.settings.ui.bold_text.isChecked():
             self.app.setStyleSheet("QWidget { font-weight: bold; }")  # enhancement issue 118
@@ -759,7 +742,7 @@ class CustomTableModel(QSqlRelationalTableModel):
 
 class CustomLoader(QUiLoader):
     def createWidget(self, className, parent=None, name=""):
-        logging.debug(f'className = {className}')
+        logger.debug(f'className = {className}')
         file_name = resource_path(name)
         if className == "PlotWidget":
             return pyqtgraph.PlotWidget(parent=parent)
@@ -810,7 +793,7 @@ class Database:
         personal_path = os.path.join(personal_dir, self.db_file)
 
         if os.path.isfile(personal_path):
-            logging.info(f"Database {self.db_file} found at {personal_dir}")
+            logger.info(f"Database {self.db_file} found at {personal_dir}")
             return personal_path
 
         global_dir = platformdirs.site_config_dir(appname=self.app_name, appauthor=False)
@@ -818,13 +801,13 @@ class Database:
 
         if os.path.isfile(global_path):
             shutil.copy2(global_path, personal_path)
-            logging.info(f"Database copied from {global_path} to {personal_path}")
+            logger.info(f"Database copied from {global_path} to {personal_path}")
             return personal_path
 
         bundled_path = resource_path(self.db_file)
         if os.path.isfile(bundled_path):
             shutil.copy2(bundled_path, personal_path)
-            logging.info(f"Database copied from {bundled_path} to {personal_path}")
+            logger.info(f"Database copied from {bundled_path} to {personal_path}")
             return personal_path
 
         directories = {os.path.dirname(os.path.abspath(__file__)), os.getcwd()}
@@ -832,7 +815,7 @@ class Database:
             source = os.path.join(directory, self.db_file)
             if os.path.isfile(source):
                 shutil.copy2(source, personal_path)
-                logging.info(f"Database copied from {source} to {personal_path}")
+                logger.info(f"Database copied from {source} to {personal_path}")
                 return personal_path
 
         raise FileNotFoundError(f"Unable to find the database {self.db_file}")
@@ -844,19 +827,20 @@ class Database:
 
         if not self.db.open():
             error = self.db.lastError().text()
-            logging.error(f"Cannot open database {db_path}: {error}")
+            logger.error(f"Cannot open database {db_path}: {error}")
             self.db = None
             QSqlDatabase.removeDatabase(self.connection_name)
             raise RuntimeError(f"Cannot open database: {error}")
 
-        logging.debug(f"{self.db_file} open: {self.db.isOpen()} Connection = {self.db.connectionName()}")
+        logger.debug(f"{self.db_file} open: {self.db.isOpen()} Connection = {self.db.connectionName()}")
 
         query = QSqlQuery(self.db)
         if query.exec("PRAGMA foreign_keys = ON;"):
-            logging.debug("Database foreign keys enforced")
+            logger.debug("Database foreign keys enforced")
         else:
-            logging.warning("Failed to enable foreign key enforcement: {query.lastError().text()}")
+            logger.warning("Failed to enable foreign key enforcement: {query.lastError().text()}")
         query.clear()
+        del query
 
         self.upgraded = self.check_version()
         return self.db
@@ -865,26 +849,21 @@ class Database:
         if self.db is None:
             return
 
-        connection_name = self.db.connectionName()
         self.db.close()
-        logging.debug(f"Database {self.db.databaseName()} open: {self.db.isOpen()}")
-
-        # Qt requires all models and queries using this connection to have
-        # released it before removeDatabase() is called.
+        logger.debug(f"Database {self.db.databaseName()} open: {self.db.isOpen()}")
         self.db = None
-        QSqlDatabase.removeDatabase(connection_name)
 
     def fetch_version(self):
         query = QSqlQuery(self.db)
         if not query.exec("PRAGMA user_version;") or not query.next():
-            logging.error(f"Cannot read database version: {query.lastError().text()}")
+            logger.error(f"Cannot read database version: {query.lastError().text()}")
             query.finish()
             return None
 
         version = query.value(0)
         query.finish()
+        del query
         return version
-
 
     def _release_connection(self):
         """Close and remove the connection before replacing its database file."""
@@ -898,12 +877,11 @@ class Database:
         self.db = None
         QSqlDatabase.removeDatabase(connection_name)
 
-        logging.debug(f"Released database connection {connection_name}: {database_path}")
+        logger.debug(f"Released database connection {connection_name}: {database_path}")
 
-    # updated method
     def check_version(self):
         existing = self.fetch_version()
-        logging.info(f"Database version is {existing}, expected {self.target_version}")
+        logger.info(f"Database version is {existing}, expected {self.target_version}")
 
         if existing == self.target_version:
             return False
@@ -914,7 +892,7 @@ class Database:
         
         answer = popUp(self.parent_window, message, "OkC", "Question")
         if answer != QMessageBox.StandardButton.Ok:
-            logging.warning("Database upgrade declined; keeping existing database.")
+            logger.warning("Database upgrade declined; keeping existing database.")
             return
 
         old_path = self.db.databaseName()
@@ -925,11 +903,13 @@ class Database:
         impex = Data._create_bands_model(self.db)
         if not impex.tm.select():
             error = impex.tm.lastError().text()
+            impex.tm.clear() #
             del impex
             raise RuntimeError(f"Cannot read preset frequencies: {error}")
 
         impex.unlimited()
         impex.exportData(backup_path)
+        impex.tm.clear() #
         del impex
 
         # Release the old connection before renaming its database file.
@@ -939,7 +919,7 @@ class Database:
         try:
             os.replace(old_path, archived_path)
         except OSError:
-            logging.exception("Could not archive the old database.")
+            logger.exception("Could not archive the old database.")
             raise
 
         # locate_db() finds the 'bundled' database and copies it into the personal configuration directory.
@@ -949,25 +929,26 @@ class Database:
 
         if not self.db.open():
             error = self.db.lastError().text()
-            logging.error(f"Cannot open replacement database: {error}")
+            logger.error(f"Cannot open replacement database: {error}")
             self.db = None
             QSqlDatabase.removeDatabase(self.connection_name)
             raise RuntimeError(f"Cannot open replacement database: {error}")
 
         query = QSqlQuery(self.db)
         if not query.exec("PRAGMA foreign_keys = ON;"):
-            logging.warning(f"Failed to enable foreign key enforcement: {query.lastError().text()}")
+            logger.warning(f"Failed to enable foreign key enforcement: {query.lastError().text()}")
         query.finish()
+        del query
 
         new_version = self.fetch_version()
         if new_version != self.target_version:
             message = (f"The replacement database has version {new_version}, "
                        f"but version {self.target_version} is required.")
-            logging.error(message)
+            logger.error(message)
             popUp(self.parent_window, message, "Ok", "Critical")
             raise RuntimeError(message)
 
-        logging.info(f"Old Database replaced with version {new_version}: {new_path}")
+        logger.info(f"Old Database replaced with version {new_version}: {new_path}")
         
         return True
 
@@ -1000,12 +981,6 @@ class Data:
         self.mapped_number = self._set_mapped_num()
         self.mapped_checkbox = self._set_mapped_box()
         self.mapped_text = self._set_mapped_text()
-    
-    # def _set_mapping(self):
-    #     '''field mapping of the checkboxes and numbers database tables, for storing startup configuration'''
-    #     mapping = ModelView('mapping', self.config, ())
-    #     mapping.tm.select()
-    #     return mapping
     
     @staticmethod
     def _create_bands_model(config):
@@ -1068,13 +1043,6 @@ class Data:
         tracecolours.tm.select()
         return tracecolours
         
-    # def _set_checkboxes(self):
-    #     # Map data tables to presets/settings/GUI fields - must be here & in this order
-    #     checkboxes = ModelView('checkboxes', self.config, ())
-    #     checkboxes.createMapper()
-    #     checkboxes.tm.select()
-    #     return checkboxes
-        
     def _create_combo_box(self, combo_type):
         combo = ModelView('combo', self.config, ())
         combo.tm.setFilter(f'type = "{combo_type}"')
@@ -1092,13 +1060,6 @@ class Data:
         correctiontext.tm.setFilter('type = "correction"')
         correctiontext.tm.select()
         return correctiontext
-        
-    # def _set_numbers(self):
-    #     # Map data tables to presets/settings/GUI fields - must be here & in this order
-    #     numbers = ModelView('numbers', self.config, ())
-    #     numbers.createMapper()
-    #     numbers.tm.select()
-    #     return numbers
     
     def _set_marker_freqs(self):
         # Map data tables to presets/settings/GUI fields - must be here & in this order
@@ -1142,7 +1103,7 @@ class Data:
         markertext.tm.setFilter('type = "marker"')
         markertext.tm.select()
         return markertext
-        
+    
       
 class Analyser(QtCore.QObject):
     '''Spectrum-analyser operations and analysis logic.  Owns operations that perform
@@ -1212,17 +1173,6 @@ class Analyser(QtCore.QObject):
            the spectrum trace(s) & recorder based on the port and device count.
            tuple 1 = (device, number of devices) tuple 2 = trace(s) to update
            If only 1 SA it updates all 4 traces. If 2 SAs: first=1&2, second=3&4; etc'''
-           
-        # routes = {(0, 1): (self.s0, self.s1, self.s2, self.s3),
-        #           (0, 2): (self.s0, self.s2),
-        #           (0, 3): (self.s0, None),
-        #           (0, 4): (self.s0, None),
-        #           (1, 2): (self.s1, self.s3),
-        #           (1, 3): (self.s1, None),
-        #           (1, 4): (self.s1, None),
-        #           (2, 3): (self.s2, None),
-        #           (2, 4): (self.s2, None),
-        #           (3, 4): (self.s3, None)}
 
         # only route for enabled ports, which may be a subset of connected ports depending on gui checkboxes
         count = self.hardware.num_enabled
@@ -1235,12 +1185,11 @@ class Analyser(QtCore.QObject):
             # may occur when a device is disabled, before its measurement thread re-starts
             indx = 0
 
-        # create the data route, i.e. spectra to update, from the matching key tuple of the dictionary 'routes'
-        # route = routes.get((indx, count))
+        # create the data route, i.e. spectra to update, from the matching key tuple of the dictionary 'self.routes'
         route = self.routes.get((indx, count))
         
         if route is None:
-            logging.info(f'failed to route data from {indx} of {count} on {port_in_use} to spectrum trace')
+            logger.info(f'failed to route data from {indx} of {count} on {port_in_use} to spectrum trace')
             self.hardware.stop(restart=False)
         else:
             self.updateGUI(route, freq, levl, maxl, minl, buffer, ser_num, indx, identifier, split, sweep_end)
@@ -1338,7 +1287,6 @@ class Analyser(QtCore.QObject):
         split = self.ui.split_scan.isChecked()
         maxF = self.dialogs.settings.ui.maxFreqBox.value() * 1e6
         interval = self.dialogs.settings.ui.intervalBox.value()
-        # rbw = self.setRBW()
         rbw_auto = self.ui.rbw_auto.isChecked()
         attn = self.attn()
         lna = self.lna()
@@ -1349,7 +1297,6 @@ class Analyser(QtCore.QObject):
             return
         
         sdr_settings = self.parent().ui_fields_to_dict()
-        # self.hardware.controls(rbw, rbw_auto, attn, lna, spur, sdr_settings)
         self.hardware.controls(self.rbw, rbw_auto, attn, lna, spur, sdr_settings)
 
         # For LNB / transverter mode, modify startF and stopF to suit LO freq
@@ -1357,10 +1304,9 @@ class Analyser(QtCore.QObject):
             startF, stopF = self.freqOffset(startF, stopF)
 
         self.split_scan(startF, stopF, self.points, split)
-        # self.set_gui_colours()
         self.set_arrays()
 
-        logging.info(f'analyser.scan: self.rbw = {self.rbw}')
+        logger.debug(f'rbw = {self.rbw}')
 
         # start device(s) scanning
         self.hardware.start(self.spectra, self.rbw, rbw_auto, self.depth,
@@ -1446,7 +1392,7 @@ class Analyser(QtCore.QObject):
 
     def setGraphFreq(self, startF, stopF):
         '''Sets the graph x-axis (frequency) display range.  Values are Hz'''
-        logging.info(f'setGraphFreq: start {startF} stop {stopF}')
+        logger.debug(f'start {startF} stop {stopF}')
         self.ui.graphWidget.setXRange(startF, stopF)
         span = stopF - startF
         if span != 0:
@@ -1463,7 +1409,7 @@ class Analyser(QtCore.QObject):
         ''''for mixers or LNBs external to TinySA.  Returns a tuple (startF, stopF)'''
         spanF = stopF - startF
         loF = self.data.bandstype.freq
-        logging.debug(f'LO freq = {loF} startF = {startF} stopF = {stopF}')
+        logger.debug(f'LO freq = {loF} startF = {startF} stopF = {stopF}')
         if loF > startF:  # high side LO so IF is inverted compared to (usual) low side LO
             scanF = (loF - startF - spanF, loF - startF)
         else:
@@ -1471,9 +1417,9 @@ class Analyser(QtCore.QObject):
         if min(scanF) < 0:
             self.sweeping = False
             scanF = (88 * 1e6, 108 * 1e6)
-            logging.info('LO frequency offset error, check settings')
+            logger.info('LO frequency offset error, check settings')
             popUp(self.ui, "LO frequency offset error, check settings", 'Ok', 'Critical')
-        logging.debug(f'freqOffset(): scanF = {scanF}')
+        logger.debug(f'freqOffset(): scanF = {scanF}')
         return scanF
 
     def rbwMask(self, startF, stopF):
@@ -1491,7 +1437,7 @@ class Analyser(QtCore.QObject):
             # manual rbw setting
             # maskFreq = self.dialogs.settings.ui.rbw_x.value() * float(self.ui.rbw_box.currentText()) * 1e3  # Hz
             maskFreq = self.dialogs.settings.ui.rbw_x.value() * self.rbw  # Hz
-            logging.debug(f'manual rbw masking factor = {maskFreq/1e3}kHz')
+            logger.debug(f'manual rbw masking factor = {maskFreq/1e3}kHz')
         return maskFreq
 
     def rbwChanged(self):
@@ -1508,7 +1454,7 @@ class Analyser(QtCore.QObject):
             rbw_multiplier = self.dialogs.settings.ui.rbw_x.value()
             points_for_span = int((self.ui.span_freq.value() * 1e6)/(self.rbw))
             points = points_for_span * rbw_multiplier
-            logging.info(f'raw points = {points}')
+            logger.debug(f'raw points = {points}')
             
             # Round up to nearest power of 2, or keep existing value if already a power of 2
             self.points = 1 << (int(points) - 1).bit_length()
@@ -1521,7 +1467,7 @@ class Analyser(QtCore.QObject):
                 self.ui.points_box.setValue(self.points)
         else:
             self.points = self.ui.points_box.value()
-            logging.info(f'setPoints: points = {self.ui.points_box.value()}')
+            logger.debug(f'points = {self.ui.points_box.value()}')
 
     def points_changed(self):
         if self.ui.points_auto.isChecked():
@@ -1560,7 +1506,7 @@ class Analyser(QtCore.QObject):
             levl[:] = levl[::-1]
             maxl[:] = maxl[::-1]
             minl[:] = minl[::-1]
-            logging.debug('invert freq axis')
+            logger.debug('invert freq axis')
             self.timespectrum.surface.axisX().setReversed(True)
         else:
             self.timespectrum.surface.axisX().setReversed(False)
@@ -1574,7 +1520,7 @@ class Analyser(QtCore.QObject):
             else:
                 self.ui.graphWidget.setLabel('bottom', units='Hz')
         except IndexError:
-            logging.info('Info: updateGUI ignored an index error')
+            logger.info('Info: updateGUI ignored an index error')
             return
 
         # update the waterfall data array
@@ -1620,7 +1566,7 @@ class Analyser(QtCore.QObject):
             data = {'Normal': levl, 'Average': avg, 'Max': maxl, 'Min': minl, 'Freeze': levl}
             if trace_type != 'Freeze':
                 spectrum.updateTrace(freq, data.get(trace_type))
-            logging.debug(f'updating {self.spectra.index(spectrum)}')
+            logger.debug(f'updating {self.spectra.index(spectrum)}')
 
             spectrum.identifier.setText(identifier)
 
@@ -1771,19 +1717,6 @@ class Analyser(QtCore.QObject):
         centreF = self.s0.trace.m0.line.value() * 1e-6
         self.ui.centre_freq.setValue(centreF)
 
-    # def updateMarker(self):  # called by timer when not scanning
-    #     startF = self.ui.start_freq.value() * 1e6  # freq in Hz
-    #     stopF = self.ui.stop_freq.value() * 1e6
-    #     maskFreq = self.rbwMask(startF, stopF)
-    #     limits = (maskFreq,
-    #               self.limits.highF.line.value(),
-    #               self.limits.lowF.line.value(),
-    #               self.limits.threshold.line.value())
-
-    #     for spectrum in self.spectra:
-    #         for marker in spectrum.mkr_list:
-    #             marker.mkr_update(limits, spectrum.trace.is_visible)  # update markers that are inside the mask
-
     def updateMarker(self):  # called by timer when not scanning
         startF = self.ui.start_freq.value() * 1e6  # freq in Hz
         stopF = self.ui.stop_freq.value() * 1e6
@@ -1830,7 +1763,7 @@ class Analyser(QtCore.QObject):
                     band_end = self.s0.set_ps_mkr(self.ui.graphWidget, stopF, colour, name)
                     self.s0.label_ps_mkr(band_end, colour, rotate, True)
             except ValueError:
-                logging.info('preset_marker {name} value error')
+                logger.info('preset_marker {name} value error')
                 continue
 
     def start_recording(self):
@@ -1844,7 +1777,7 @@ class Analyser(QtCore.QObject):
         count = self.hardware.num_enabled
         if not self.hardware.is_scanning:
             self.ui.scan_button.clicked.emit()
-        logging.info(f'start recording from {count} devices')
+        logger.info(f'start recording from {count} devices')
         for i in range(count):
             # points = self.spectra[i].points
             points = Calc.graph_points
@@ -2041,11 +1974,11 @@ class Analyser(QtCore.QObject):
             dB = str(record.value('dB'))
             command = 'correction ' + mode + entry + frequency + dB + '\r'
             response = device.serialQuery(command)
-            logging.debug(f'upload_correction(): {response}')
+            logger.debug(f'upload_correction(): {response}')
             if response != 'updated ' + entry + 'to ' + frequency + dB:
                 # the error trapping on the tinySA is not comprehensive so this may not work for all scenarios
                 update_failed = True
-                logging.info(f'Update failure: {command}')
+                logger.info(f'Update failure: {command}')
             else:
                 self.dialogs.offset.ui.progress.setValue(100 * int(i / (self.data.correction.tm.rowCount() - 1)))
         if update_failed:
@@ -2076,8 +2009,6 @@ class Analyser(QtCore.QObject):
         self.ui.rbw_auto.clicked.connect(self.rbwChanged)
         self.ui.points_auto.clicked.connect(self.points_changed)
         self.ui.points_box.editingFinished.connect(self.points_changed)
-    
-        # self.ui.sampleRepeat.valueChanged.connect(self.sampleRep)
     
         # filebrowse
         self.dialogs.file_browse.ui.listWidget.itemClicked.connect(self.show_file)
@@ -2318,7 +2249,7 @@ class ModelView():
     
     def set_current_row(self, row):
         self.currentRow = row
-        logging.debug(f'set_current_row: row {self.currentRow} clicked')
+        logger.debug(f'set_current_row: row {self.currentRow} clicked')
 
     def set_filter(self, sql):
         self.tm.setFilter(sql)
@@ -2333,19 +2264,16 @@ class ModelView():
         self.dwm.setSubmitPolicy(QDataWidgetMapper.SubmitPolicy.AutoSubmit)
 
     def addRow(self):  # adds a blank row to the table widget above current row
-        logging.debug(f'addRow(): currentRow = {self.currentRow}')
+        logger.debug(f'currentRow = {self.currentRow}')
         if self.currentRow == 0:
             self.tm.insertRow(0)
         else:
             self.tm.insertRow(self.currentRow)
         self.tm.layoutChanged.emit()  # don't invoke select() because row not yet populated or saved
 
-    # def saveChanges(self):
-    #     self.dwm.submit()
-
     def deleteRow(self, single=True):  # deletes rows in the table widget
         if single:
-            logging.debug(f'deleteRow: current row = {self.currentRow}')
+            logger.debug(f'current row = {self.currentRow}')
             self.tm.removeRow(self.currentRow)
         else:
             for i in reversed(range(0, self.tm.rowCount())):  # Reversing avoids a shifting-index problem
@@ -2355,9 +2283,9 @@ class ModelView():
 
     def insertData(self, **data):
         record = self.tm.record()
-        logging.debug(f'insertData: record = {record}')
+        logger.debug(f'record = {record}')
         for key, value in data.items():
-            logging.debug(f'insertData: key = {key} value={value}')
+            logger.debug(f'key = {key} value={value}')
             record.setValue(str(key), value)
         self.tm.insertRecord(-1, record)  # -1 means after existing records
         self.tm.select()
@@ -2382,7 +2310,7 @@ class ModelView():
         relation_model = self.tm.relationModel(column)
     
         if relation_model is None:
-            logging.warning(f"No relation configured for field '{field}'")
+            logger.warning(f"No relation configured for field '{field}'")
             return None
     
         related_value = relation_model.fieldIndex(relation.displayColumn())
@@ -2393,7 +2321,7 @@ class ModelView():
             if record.value(related_value) == display_value:
                 return record.value(related_key)
     
-        logging.warning(f"Unknown '{field}' value of '{related_value}'")
+        logger.warning(f"Unknown '{field}' value of '{related_value}'")
         return None
 
     def writeCSV(self, fileName):
@@ -2411,7 +2339,7 @@ class ModelView():
     def exportData(self, filename=''):
         if filename == '':
             filename = QFileDialog.getSaveFileName(caption="Save As", filter="Comma Separated Values (*.csv)")[0]
-        logging.info(f'exporting data to {filename}')
+        logger.info(f'exporting data to {filename}')
         if filename != '':
             self.writeCSV(filename)
 
@@ -2422,7 +2350,7 @@ class ModelView():
     def update_row(self, row, **data):
         record = self.tm.record(row)
         for key, value in data.items():
-            logging.debug(f'update_row: key = {key} value={value}')
+            logger.debug(f'key = {key} value={value}')
             record.setValue(str(key), value)
         self.tm.setRecord(row, record)
         # self.updateModel()
@@ -2434,7 +2362,7 @@ class ModelView():
 # other methods
 
 def clickEvent():
-    logging.info('clickEvent')
+    logger.info('clickEvent')
   
     
 def save_sweep(file_name, frequencies, readings):
@@ -2445,15 +2373,6 @@ def save_sweep(file_name, frequencies, readings):
     dBm = np.transpose(np.round(array, decimals=2))
     
     np.savetxt(file_name, dBm, delimiter=',', fmt='%.2f')
-
-
-def fetchVersion(db):
-    query = QSqlQuery(db)
-    query.exec("PRAGMA user_version;")  # execute PRAGMA command to fetch the user-defined version number
-    query.next()  # advances to the result row, and query.value(0) retrieves the user version.
-    version = query.value(0)
-    query.clear()
-    return version
 
 def popUp(window, message, button, icon):
     if window is None:
@@ -2470,15 +2389,15 @@ def popUp(window, message, button, icon):
     
 def main():
 
-    logging.basicConfig(format="%(message)s", level=logging.INFO, force=True)    
+    logging.basicConfig(format="%(module)s.%(funcName)s: %(message)s", level=logging.INFO, force=True)    
 
     app = QApplication.instance()
     if not app:
         app = QApplication([])
     app.setStyle("Fusion")
     app.setApplicationName('QtTinySA')
-    app.setApplicationVersion(' v2.1._20_12')
-    logging.info(f'{app.applicationName()} {app.applicationVersion()}')
+    app.setApplicationVersion(' v2.1._30_12')
+    logger.info(f'{app.applicationName()} {app.applicationVersion()}')
 
     # pyqtgraph custom exporters
     WWBExporter.register()
@@ -2500,6 +2419,7 @@ def main():
     finally:
         # exit_handler()  # close cleanly
         controller.shutdown()
+        del controller
         app.quit()
 
 if __name__ == "__main__":

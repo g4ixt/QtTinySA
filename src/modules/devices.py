@@ -23,14 +23,16 @@ from platform import system
 from modules.utility import FakePortInfo, Calc
 from modules.tiny_reader import TinySAReader
 
+logger = logging.getLogger(__name__)
+
 SOAPY = True
 try:
-    from modules.soapy_receiver_mp import SoapyReceiverProcess
-    from modules.soapy_receiver_mp import calculate_fft_size
-    from modules.soapy_receiver_mp import list_devices
+    from modules.soapy_receiver_mp_37 import SoapyReceiverProcess
+    from modules.soapy_receiver_mp_37 import calculate_fft_size
+    from modules.soapy_receiver_mp_37 import list_devices
 except ImportError:
     SOAPY = False
-    logging.info('SoapySDR Python bindings not found. Install if required.')
+    logger.info('SoapySDR Python bindings not found. Install if required.')
 
 threadpool = QThreadPool()
 threadpool.setMaxThreadCount(max(threadpool.maxThreadCount(), 12))
@@ -100,7 +102,7 @@ class USBdevice(QObject):
             key = (port.vid, port.pid)
             if key in SERIAL_HW and port not in self.ports:
                 # make a list of recognised devices
-                logging.info(f'Found serial device {hex(key[0])} {hex(key[1])} {SERIAL_HW[key]} on {port.device}')
+                logger.info(f'Found serial device {hex(key[0])} {hex(key[1])} {SERIAL_HW[key]} on {port.device}')
                 self.ports.append(port)
                 self.connect(port, driver=None)
            
@@ -139,10 +141,10 @@ class USBdevice(QObject):
                         continue
                     else:
                         self.soapy_devs.append((SOAPY_HW[(vid, pid)], dsn))
-                        logging.info(f'usb.core found {SOAPY_HW[(vid, pid)]} serial number {dsn}')
+                        logger.info(f'usb.core found {SOAPY_HW[(vid, pid)]} serial number {dsn}')
                         new_device = True
                 except ValueError:
-                    logging.info(f'{SOAPY_HW[(vid, pid)]} failed serial number query and was blacklisted')
+                    logger.info(f'{SOAPY_HW[(vid, pid)]} failed serial number query and was blacklisted')
                     self.blacklist.append((vid, pid))
                     continue
         if new_device:
@@ -156,12 +158,12 @@ class USBdevice(QObject):
                     dev_id = name + "_" + sn
                     port = FakePortInfo(device=dev_id, name=name, description=label, serial_number=sn, product=name)
                     if port not in self.ports:
-                        logging.info(f'Soapy recognised {name} serial number {sn} with {driver} driver')
-                        # logging.info(f'Attempting to connect {name}')
+                        logger.info(f'Soapy recognised {name} serial number {sn} with {driver} driver')
+                        # logger.info(f'Attempting to connect {name}')
                         self.ports.append(port)
                         self.connect(port, driver=driver)
             else:
-                logging.info('Soapy module not installed or it is disabled in preferences')
+                logger.info('Soapy module not installed or it is disabled in preferences')
         
     def probe_soapy_disconnects(self):
         x = 0
@@ -171,13 +173,13 @@ class USBdevice(QObject):
         if system() == 'Linux' or system() == 'Darwin' or port.product in ['LimeSDR-USB', 'LimeSDR Mini']:
             return port.product
         else:
-            logging.info('OS is windows')
+            logger.info('OS is windows')
             return 'tinySA4'
 
     def port_to_num(self, usbPort):
         # port number sets the order devices are used and the gui list order
         port_names = [port.device for port in self.ports]
-        logging.debug(f'port names = {port_names}')
+        logger.debug(f'port names = {port_names}')
         port_num = port_names.index(usbPort)
         return port_num
 
@@ -185,7 +187,7 @@ class USBdevice(QObject):
         '''set up the specific device measurement function depending on the description from the usb port probe'''
         
         if len(self.devices) == 4:
-            logging.info('connect: cannot connect more than 4 devices')
+            logger.info('connect: cannot connect more than 4 devices')
             return
 
         port_num = self.port_to_num(port.device)
@@ -215,17 +217,17 @@ class USBdevice(QObject):
             if test is True:
                 self.set_gui_dev_info(sa, port_num)
             else:
-                logging.info(f'test of {port} failed')
+                logger.info(f'test of {port} failed')
                 self.disconnect(port)
                 self.devices.remove(sa)
         else:
             # take this inadequate step and fix it properly later
-            logging.warning(f'device {description} is not supported')
+            logger.warning(f'device {description} is not supported')
 
     def disconnect(self, usbPort):
         for device in self.devices:
             if device.usbPort == usbPort:
-                logging.info(f'{device.name} {device.sn} has disconnected from {device.usbPort}')
+                logger.info(f'{device.name} {device.sn} has disconnected from {device.usbPort}')
                 self.stop(restart=False)  # stop running thread; doesn't return until thread has stopped
                 device.close()
                 port_num = self.port_to_num(usbPort)
@@ -234,11 +236,12 @@ class USBdevice(QObject):
                 break
 
     def force_disconnect(self, skip_files=True):
-        for port in self.ports:
+        current_ports = self.ports.copy()
+        for port in current_ports:
             if skip_files and port.device in ['F0', 'F1', 'F2', 'F3']:
                 continue
             else:
-                logging.info(f'disconnect {port.device}')
+                logger.info(f'disconnect {port.device}')
                 self.disconnect(port.device)
                 self.ports.remove(port)
 
@@ -250,7 +253,7 @@ class USBdevice(QObject):
     def set_gui_dev_info(self, device, port_num):
         state = device.enabled
         sn = str(device.sn)
-        description = device.name[:8]
+        description = device.name[:12]
         port = device.usbPort
         tooltip = device.name + '\n' + 's/n ' + sn + '\n'
         self.update_info.emit(port_num, description, tooltip, state)
@@ -297,7 +300,7 @@ class USBdevice(QObject):
                     points = spectra[indx].points
                     device.graph_start = startF
                     device.graph_finis = stopF
-                    logging.debug(f'usbInstr.start: startF={startF} stopF={stopF} pts={points}')
+                    logger.debug(f'startF={startF} stopF={stopF} pts={points}')
                     device.sa = Worker(device.measurement, startF, stopF, points,
                                        rbw, rbw_auto, depth, maxF, interval, split, sdr_settings, loop)
                     device.fifoTimer.stop()
@@ -317,11 +320,11 @@ class USBdevice(QObject):
                         device.sweeping = False  # the measurement threads keep looping if this is True
         for device in self.devices:
             # if device.threadRunning:
-            #     logging.debug('waiting for measurement thread to stop')
+            #     logger.debug('waiting for measurement thread to stop')
             #     time.sleep(0.1)
             deadline = time.perf_counter() + 2.0
             while device.threadRunning and time.perf_counter() < deadline:
-                logging.debug('waiting for measurement thread to stop')
+                logger.debug('waiting for measurement thread to stop')
                 time.sleep(0.02)
         self.is_scanning = False
         self.stopped.emit(restart)
@@ -347,7 +350,7 @@ class USBdevice(QObject):
         dev = file_name
         port = FakePortInfo(device=port_name, description=file_name, serial_number=player.sn)
         player.usbPort = port.device
-        logging.info(f'{port_name} {file_name} from {player.sn} loaded as player {player.name}')
+        logger.info(f'{port_name} {file_name} from {player.sn} loaded as player {player.name}')
         
         if self.loaded_files == 4:
             old_player = self.devices.pop(0)  # pop the old player's instance from the start of the device list
@@ -395,9 +398,9 @@ class Worker(QRunnable):
     @Slot()
     def run(self):
         '''Initialise the runner'''
-        logging.debug(f'{self.fn.__name__} thread running')
+        logger.debug(f'{self.fn.__name__} thread running')
         self.fn(*self.args)
-        logging.debug(f'{self.fn.__name__} thread stopped')
+        logger.debug(f'{self.fn.__name__} thread stopped')
 
 
 class Buffer():
@@ -465,9 +468,9 @@ class Tiny(QObject):
         self.setScale()
         try:
             self.usb = serial.Serial(usbPort, baudrate=576000)
-            logging.debug(f'Serial port {usbPort} open: {self.usb.isOpen()}')
+            logger.debug(f'Serial port {usbPort} open: {self.usb.isOpen()}')
         except serial.SerialException:
-            logging.info('Serial port exception. Is your username in the "dialout" group?')
+            logger.info('Serial port exception. Is your username in the "dialout" group?')
             return
         self.clearBuffer()
         self.setCmdQ()
@@ -491,11 +494,11 @@ class Tiny(QObject):
         if self.usb:
             for i in range(4):  # try 4 times to communicate with tinySA over USB serial
                 version = self.version()
-                logging.debug(f'TinySA on {usbPort} test {i} version = {version}')
+                logger.debug(f'TinySA on {usbPort} test {i} version = {version}')
                 if version is not None:
                     firmware = str.splitlines(version)
                     self.firmware = firmware[0].split('_')[-1]
-                    logging.debug(f'{usbPort} test {i} reports {self.firmware}')
+                    logger.debug(f'{usbPort} test {i} reports {self.firmware}')
                     break
                 else:
                     time.sleep(0.5)
@@ -505,7 +508,7 @@ class Tiny(QObject):
                 info = self.info()
                 self.sn = int(self.serial_num().split(' ')[-1])
                 self.name = str.splitlines(info)[0]
-                logging.info(f'Connected {self.name} sn={self.sn} fw={self.firmware}')
+                logger.info(f'Connected {self.name} sn={self.sn} fw={self.firmware}')
                 self.enabled = True
                 return True
             else:
@@ -525,7 +528,7 @@ class Tiny(QObject):
     def close(self):
         if self.usb:
             self.usb.close()
-            logging.debug(f'Close: Serial port {self.usbPort} open: {self.usb.isOpen()}')
+            logger.debug(f'Serial port {self.usbPort} open: {self.usb.isOpen()}')
             self.usb = None
 
     def sweepTimeout(self, frequencies, rbwTxt, spur):  # freqs are in Hz
@@ -545,7 +548,7 @@ class Tiny(QObject):
             timeout *= 2  # scan time doubles with spur on or spur auto above 800 MHz
         # transfer is done in blocks of 20 points, this is the timeout for one block
         timeout = timeout * 20 / points + 1  # minimum is 1 second
-        logging.debug(f'sweepTimeout = {timeout:.2f} s')
+        logger.debug(f'sweepTimeout = {timeout:.2f} s')
         return timeout
 
     def measurement(self, startF, stopF, points, rbw, rbw_auto, depth, maxF, interval, split, sdr_settings, loop=True):
@@ -566,7 +569,7 @@ class Tiny(QObject):
         while self.sweeping:
             if not tiny.event_queue.empty():
                 severity, msg = tiny.event_queue.get_nowait()
-                logging.info(f'tinySA: {msg}')
+                logger.info(f'tinySA: {msg}')
                 self.signals.error.emit(None, msg, 'Ok', severity)
                 self.sweeping = False
                 break
@@ -584,7 +587,7 @@ class Tiny(QObject):
                 self.signals.result.emit(freqs, power, maxl, minl, buffer,
                                          self.usbPort, self.sn, self.name, split, sweep_complete)
             except queue.Empty:
-                logging.info('no data from tinySA after 5 seconds; stopped')
+                logger.info('no data from tinySA after 5 seconds; stopped')
                 self.sweeping = False
                 break
 
@@ -603,7 +606,7 @@ class Tiny(QObject):
             maxF = min(960000000, maxF)
 
         if valid_rbw != rbw:
-            logging.info(f'tinySA does not have a {rbw} RBW filter.  Set to {valid_rbw} instead')
+            logger.info(f'tinySA does not have a {rbw} RBW filter.  Set to {valid_rbw} instead')
 
         # clamp frequencies to valid values for hardware
         startF = np.clip(startF, 100000, maxF)
@@ -614,7 +617,7 @@ class Tiny(QObject):
     def usbSend(self):
         while self.fifo.qsize() > 0:
             command = self.fifo.get(block=True, timeout=1)
-            logging.info(f'  tinySA {command}')
+            logger.debug(f'  tinySA {command}')
             self.serialWrite(command)
 
     def serialQuery(self, command):
@@ -622,14 +625,14 @@ class Tiny(QObject):
             self.usb.write(command.encode())
             self.usb.read_until(command.encode() + b'\n')  # skip command echo
             response = self.usb.read_until(b'ch> ')  # until prompt
-            logging.debug(f'serialQuery: response = {response}')
+            logger.debug(f'response = {response}')
             return response[:-6].decode()  # remove prompt
         except UnicodeDecodeError:
-            logging.info('serialQuery: ignored UnicodeDecodeError')
+            logger.info('ignored UnicodeDecodeError')
 
 
     def serialWrite(self, command):
-        logging.debug(f'serialWrite: command = {command}')
+        logger.debug(f'command = {command}')
         self.usb.write(command.encode())
         self.usb.read_until(b'ch> ')  # skip command echo and prompt
 
@@ -783,7 +786,7 @@ class Tiny(QObject):
         self.fifo.put(command)
 
     def setRBW(self, rbw):
-        logging.info(f'devices: setRBW input value = {rbw}')
+        logger.info(f'devices: setRBW input value = {rbw}')
         command = f'rbw {float(rbw / 1000)}\r'
         self.fifo.put(command)
 
@@ -817,9 +820,9 @@ class Nano(QObject):
     def setDevice(self, usbPort):
         try:
             self.usb = serial.Serial(usbPort, baudrate=576000, timeout=3)
-            logging.debug(f'Serial port {usbPort} open: {self.usb.isOpen()}')
+            logger.debug(f'Serial port {usbPort} open: {self.usb.isOpen()}')
         except serial.SerialException:
-            logging.info('Serial port exception. Is your username in the "dialout" group?')
+            logger.info('Serial port exception. Is your username in the "dialout" group?')
             # popUp(QtTSA, 'Serial port exception', 'Ok', 'Critical')
             return
         self.clearBuffer()
@@ -829,7 +832,7 @@ class Nano(QObject):
     def close(self):
         if self.usb:
             self.usb.close()
-            logging.debug(f'Close: Serial port {self.usbPort} open: {self.usb.isOpen()}')
+            logger.debug(f'Serial port {self.usbPort} open: {self.usb.isOpen()}')
             self.usb = None
 
     def clearBuffer(self):
@@ -845,7 +848,7 @@ class Nano(QObject):
         return response[:-6].decode()  # remove prompt
 
     def serialWrite(self, command):
-        logging.debug(f'serialWrite: command = {command}')
+        logger.debug(f'command = {command}')
         self.usb.write(command.encode())
         self.usb.read_until(b'ch> ')  # skip command echo and prompt
  
@@ -866,7 +869,7 @@ class Nano(QObject):
         if self.usb:
             for i in range(4):  # try 4 times to communicate with tinySA over USB serial
                 version = self.version()
-                logging.debug(f'Nano test {i} version = {version}')
+                logger.debug(f'Nano test {i} version = {version}')
                 if version is not None:
                     self.firmware = version
                     break
@@ -877,7 +880,7 @@ class Nano(QObject):
                 self.sn = self.serial_num()
                 self.name = str.splitlines(info)[0].split(' ')[-1]
                 # Connected {self.name} sn={self.sn} fw={self.firmware} with ID={self.id}
-                logging.info(f'Connected {self.name} sn={self.sn} fw={self.firmware} on {usbPort}')
+                logger.info(f'Connected {self.name} sn={self.sn} fw={self.firmware} on {usbPort}')
                 self.enabled = True
                 return True
             else:
@@ -958,10 +961,10 @@ class Nano(QObject):
                         break
                 except ValueError:
                     # may happen on auto-restart after settings change
-                    logging.info('nano: value error')
+                    logger.info('nano: value error')
                     continue
                 
-                logging.debug(f'levl = {np.shape(levl)} freq = {np.shape(freq)}')
+                logger.debug(f'levl = {np.shape(levl)} freq = {np.shape(freq)}')
                 # self.signals.result.emit(freq, levl, maxl, minl, buffer, self.id, self.sn, 0, split, False)
                 self.signals.result.emit(freq, levl, maxl, minl, buffer, self.usbPort, self.sn, 0, split, False)
 
@@ -1021,64 +1024,6 @@ class Nano(QObject):
 # data [0-6]: Dumps specific sweep data?
 # 0:S11, 1:S21, 2:Directivity, 3:Source Match, 4:Reflection Tracking
 # 5:Transmission Tracking, 6:Isolation
-
-
-
-
-class SDRplay(QObject):
-    '''
-    SoapySDR Support
-
-    IQ Balance
-    
-    The driver defaults to true via the iqcorr_ctrl parameter. It can be manually toggled via hardware arguments:
-    iqcorr_ctrl=true
-    
-    DC Removal
-    
-    • The hardware structure handles DC offset removal natively via the standard SoapySDR corrections framework.
-	• Control string: dc_offset_mode=true or via standard setDCOffsetMode() API commands
-    
-    sdr.setDCOffsetMode(SOAPY_SDR_RX, 0, True)  # Enables DC removal mode
-
-    RX Gain
-    
-    • The RSPdx exposes specific gain controls across its multi-stage design:
-	• IFGR (IF Gain Reduction): Adjusts the baseband gain stage (typically ranges from 20 to 59 dB).
-	• RFGR (RF Gain Reduction / LNA State): Selectable step-attenuation levels (ranges from 0 to 27 dB, mapping to
-      the specific LNA attenuation steps for the chosen frequency band).
-	• rfgain_sel: Numeric profile selection (0 to 27) that acts as an overall target state 
-    
-    sdr.setGain(SOAPY_SDR_RX, 0, "IFGR", 35.0)   # IF Gain Reduction stage
-    sdr.setGain(SOAPY_SDR_RX, 0, "RFGR", 12.0)   # RF (LNA) Gain Reduction
-    sdr.setGainMode(SOAPY_SDR_RX, 0, True)       # Turn on AGC
-    
-    FIR Selection
-    
-    • You cannot upload custom arbitrary FIR taps directly via SoapySDR, but you can select the analog filter
-      bandwidths natively supported by the RSPdx's internal chip.
-	• Selectable bandwidth options using bandwidth= 0.2, 0.3, 0.6, 1.536, 5, 6, 7, and 8 MHz.
-    
-    # Select an anti-aliasing hardware filter bandwidth (in Hz)
-    sdr.setBandwidth(SOAPY_SDR_RX, 0, 200000.0)  # 200 kHz preset filter
-    sdr.setBandwidth(SOAPY_SDR_RX, 0, 8000000.0)  # 8 MHz preset filter
-    
-    
-    Antenna Switch	Yes	  antenna="Antenna A"	Selects physical inputs Antenna A, B, or C (HDR port).
-    Bias-T	Yes	  biasT_ctrl=true	Provides 4.7V DC to power external LNAs on Antenna B.
-    
-    sdr.setAntenna(SOAPY_SDR_RX, 0, "Antenna C")  # Switches physical input to HDR port (Antenna C)
-    sdr.writeSetting("biasT_ctrl", "true")         # Directs 4.7V DC down Antenna B path
-
-    
-    Hardware Notch Filters
-    
-    The RSPdx features dedicated physical broadcast filter traps that can be clicked on or off via argument strings:
-	• rfnotch_ctrl=true/false (Broadcast FM / AM Notch Filter)
-	• dabnotch_ctrl=true/false (DAB Band Notch Filter)
-    
-    sdr.writeSetting("rfnotch_ctrl", "true")    # Engage AM/FM Broadcast Notch filter
-    sdr.writeSetting("dabnotch_ctrl", "true")   # Engage DAB Band Notch filter'''
 
 
 class SoapySDRDevice(QObject):
@@ -1168,7 +1113,7 @@ class SoapySDRDevice(QObject):
         else:
             # Above 18-20 MSps, 10 MHz cannot clear the span; keep LO centered
             offset = 0.0
-            logging.info('Sample rate >= 18MS/s. NCO offset set to zero since it cannot clear span')
+            logger.info('Sample rate >= 18MS/s. NCO offset set to zero since it cannot clear span')
     
         # Size analog LPF to cover shifted passband + 15% roll-off margin
         req_bw = 2.0 * (abs(offset) + 0.5 * sample_rate) * 1.15
@@ -1256,8 +1201,8 @@ class SoapySDRDevice(QObject):
 
     def _set_arr(self, depth):
         # fetch the actual sweep and FFT parameters, which are calculated after setting RBW
-        fft_size = self.sdr.fft_size
-        swp_size = self.sdr.composite_size
+        fft_size = self.sdr.output_size
+        swp_size = self.sdr.output_size
         num_segs = self.sdr.num_segments
         
         # maxl = np.full(fft_size, -140, dtype=float)
@@ -1274,19 +1219,22 @@ class SoapySDRDevice(QObject):
         '''SDR fft size is calculated and optimised based on span, RBW and kaiser window beta.
            In segments mode the segments slightly overlap so the array size is bigger than for composite'''
         self.threadRunning = True
-        # span = stopF - startF
 
         if sdr_settings.get("sdr_mode_s"):
             mode = "segments"
             self.sdr.set_offset_tuning(int(span / 4))
         else:
             mode = "composite"
-        # self.sdr.set_sweep(startF, stopF, output_mode=mode)
+            
+        self.sdr.set_sweep(startF, stopF, output_mode=mode)
         
-        span = stopF - startF
-        self.sdr.set_span(span)
-        centreF = (startF + int(span / 2))
-        self.sdr.set_center_frequency(centreF)      
+        self.sdr.set_average_window_ms(interval)
+        # self.sdr.set_average_window_ms(0)
+        
+        # span = stopF - startF
+        # self.sdr.set_span(span)
+        # centreF = (startF + int(span / 2))
+        # self.sdr.set_center_frequency(centreF)      
          
         # rbw must be set after the sample rate
         self.sdr.set_rbw(rbw)
@@ -1296,8 +1244,6 @@ class SoapySDRDevice(QObject):
             self._set_lime_gfir(sdr_settings)
             self._set_lime_NCO_offset(sdr_settings)
 
-        # fetch the actual sweep and FFT parameters, which are calculated after setting RBW
-        # fft_size = self.sdr.fft_size
         maxl, minl, buffer = self._set_arr(depth)
         
         self.sdr.start()
@@ -1306,12 +1252,8 @@ class SoapySDRDevice(QObject):
         while self.sweeping:
             if not self.sdr.event_queue.empty():
                 event = self.sdr.event_queue.get_nowait()
-                logging.info(f'SoapySDR: {event[1]}')
+                logger.info(f'SoapySDR: {event[1]}')
                 # if event[0] == "status":
-                #     # a status message alerts to a possible FFT size change
-                #     new_fft_size = self.sdr.fft_size
-                #     if new_fft_size != fft_size:
-                #         maxl, minl, buffer = self._set_arr(depth)
 
             try:
                 # fetch data from the mp queue.  Blocks until timeout, consuming no cpu cycles, until data pops up.
@@ -1322,14 +1264,14 @@ class SoapySDRDevice(QObject):
                     buffer[:] = np.roll(buffer, 1, axis=0)
                     buffer[0] = power
                 except ValueError:
-                    logging.info(f'Lime measurement: skipped array size mismatch')
+                    logger.info(f'Lime measurement: skipped array size mismatch')
                 
                 # send the measurement data to router() in the Analyser class
                 # sn is a string for Lime but the 'result' signal expects int so send 100 for now
                 ser = 100
                 self.signals.result.emit(freqs, power, maxl, minl, buffer, self.usbPort, ser, self.name, split, True)
             except queue.Empty:
-                logging.info('no data from SDR after 5 seconds; stopped')
+                logger.info('no data from SDR after 5 seconds; stopped')
                 break
               
         self.sdr.stop()
@@ -1340,7 +1282,7 @@ class SoapySDRDevice(QObject):
         port_list = port.split('_')
         self.name = port_list[0]
         self.sn = port_list[1]
-        logging.info(f'name= {self.name} sn = {self.sn}')
+        logger.info(f'name= {self.name} sn = {self.sn}')
         return True
 
     @Slot()
@@ -1352,7 +1294,7 @@ class SoapySDRDevice(QObject):
         if self.sdr is not None:
             self.sweeping = False   # tell measurement()'s loop to exit, if a scan is currently running
             self.sdr.shutdown(timeout=5.0)
-            logging.debug(f'Close: Lime SDR {self.usbPort} stopped')
+            logger.debug(f'Close: Lime SDR {self.usbPort} stopped')
             self.sdr = None
 
 class SiglentSA(QObject):
@@ -1395,7 +1337,7 @@ class Recorder(QObject):
         self.signals.progress.connect(sigs["progress"])
    
     def record(self, freq, levl, ser_num):  # called once each sweep by a signal from router() in analyser
-        logging.debug(f'record: ser_num = {ser_num}')
+        logger.debug(f'ser_num = {ser_num}')
         if self.row_count == 0:
             # set row 0 col 0 to serial num and col 1 onward to frequency values for each point
             self.data_arr[0, 0] = ser_num
@@ -1407,7 +1349,7 @@ class Recorder(QObject):
         
     def save_recording(self, folder):
             # save a copy of arr to file; omit all-NaN rows to minimise file size for short recordings
-            logging.info(f'saving recording from {self.sn} dev{self.id} at row {self.row_count}')
+            logger.info(f'saving recording from {self.sn} dev{self.id} at row {self.row_count}')
             save_time = time.strftime('%Y-%m-%d-%H%M%S')
             file_name = str(save_time + '_s' + str(self.sn) + '_d' + str(self.id))
             file_name = os.path.join(folder, file_name)

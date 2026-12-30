@@ -12,6 +12,8 @@ import logging
 import numpy as np
 from modules.utility import Calc
 
+logger = logging.getLogger(__name__)
+
 class TinySAReader:
     """Thin controller matching the new SoapySDR wrapper interface (swaps cleanly to mp.Process later)."""
     TINYSA_PACKET = np.dtype([('marker', 'u1'), ('val', '<u2')])
@@ -159,7 +161,7 @@ def _tinysa_reader_worker(usb, stop_event, data_queue, event_queue, startF, stop
                     last_emit = now
 
     except Exception as exc:
-        logging.exception('tinySA reader error')
+        logger.exception('tinySA reader error')
         event_queue.put(('Critical', str(exc)))
         data_queue.put((None, None, None))  # wake consumer immediately on error
 

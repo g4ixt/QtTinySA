@@ -20,6 +20,8 @@ from PySide6.QtWidgets import QButtonGroup, QDialog
 
 FREQ_UNIT = {'Hz':1, 'kHz':1e3, 'MHz':1e6, 'GHz':1e9}
 
+logger = logging.getLogger(__name__)
+
 class Calc():
     
     # specification for waterfall, 3D graph and spectrum graph fixed pixel width
@@ -35,7 +37,7 @@ class Calc():
                 decimal = 0
             else:
                 decimal = np.clip(int(np.log10(spotF)) - int(np.log10(HzPp)), 0, 6)  # number of decimals
-                logging.debug(f'fPrecision: pF = {HzPp} dp = {decimal}')
+                logger.debug(f'fPrecision: pF = {HzPp} dp = {decimal}')
         else:
             decimal = 6
         return decimal
@@ -160,7 +162,7 @@ class Calc():
             out_freq = np.interp(new_x, old_x, freq)
             out_linear = np.interp(new_x, old_x, levl)
             
-            logging.debug(f'upsample {num_points} to {Calc.graph_points}')
+            logger.debug(f'upsample {num_points} to {Calc.graph_points}')
     
         # Downsample if > 1,024 points
         else:
@@ -176,7 +178,7 @@ class Calc():
             # Stretch in linear power to the next multiple of 1,024 (e.g., 2,048) before downsampling
             else:
 
-                logging.debug(f'downsample {num_points} to {Calc.graph_points}')
+                logger.debug(f'downsample {num_points} to {Calc.graph_points}')
 
                 factor = int(np.ceil(num_points / Calc.graph_points))
                 aligned_size = factor * Calc.graph_points

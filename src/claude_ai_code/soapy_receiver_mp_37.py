@@ -47,8 +47,20 @@ Architecture, and why it looks different from soapy_receiver.py:
         QtTinySA's own consumer thread for the exact samples it needs, with no way to guarantee it wins. A
         separate channel avoids that.
 
+What arrives on data_queue: one item per averaging window (set_average_window_ms(), default 50 ms),
+(freqs, power, timestamp, port_in_use). freqs (int64, Hz) and power (float32, dB, 0 dB = a full-scale tone) are both
+output_size = 1024 points long in every mode, so arrays sized once from output_size always fit. Captures are averaged
+in linear power, counting only captures that really happened; a segment with none in a window leaves NaN there, which
+np.fmax/np.fmin max/min hold and np.nanmean averages skip. Wide spectra are squeezed to 1024 points by peak detection,
+so a narrow carrier keeps its true height and place. The 1024 points cover the span (or sweep range) asked for,
+rounded up to a multiple of 1024 bins, not the whole sample-rate band. A narrow RBW needs a long window of data
+(about 1.5/RBW seconds), so in single-capture mode successive spectra overlap (set_overlap()) and the display
+still updates several times a second.
+
 Requires:
     pip install numpy
+    pip install pyfftw      (optional: about 4-5x faster than numpy's FFT here; numpy is used if it is absent)
+    spectrum_helpers.py     (alongside this file: the FFT engine and the graph resampler, kept free of Qt)
     SoapySDR Python bindings (build/install from
     https://github.com/pothosware/SoapySDR/wiki/PythonSupport)
 
@@ -66,7 +78,7 @@ to miss if you developed against an older Python where Linux's default ("fork") 
 Release history
 ---------------
 A "release" is each time a version of this code was handed over. They were not numbered at the time: the numbers
-below were counted afterwards from the development transcript (23 handovers up to 2026-10-04, 10 more since), so
+below were counted afterwards from the development transcript (23 handovers up to 2026-10-04, 10 more up to 33), so
 treat them as a count, not a promise about size. The first 14 handovers were the threading variant
 (soapy_receiver.py); this multiprocessing file began at release 15. __version__ is simply the latest number.
 
@@ -91,12 +103,31 @@ treat them as a count, not a promise about size. The first 14 handovers were the
          five order-dependent setters became one; the sample-rate readback is now a hard check instead of a silent
          adjustment; simpler LO retune (a dead frequency stays dead for the run); query_sample_rate_range removed;
          the ENBW constant is cached; version numbering added.
+  35     2026-12-21. Faster, quieter spectra, built on the pyfftw / averaging / 1024-point ideas in the user's own
+         edit of release 34. pyfftw FFT (numpy if absent) and the graph resampler live in a Qt-free
+         spectrum_helpers.py. Captures are averaged in linear power over a window set by set_average_window_ms(),
+         counting only captures that happened. Every spectrum sent is output_size = 1024 points in all modes
+         (segments mode = the whole sweep, uncropped), squeezed by exact peak detection. MIN_FFT_SIZE is 1024 and
+         sweeps are laid out on whole bins, so every length is a multiple of 1024: composites are tiled exactly and
+         no interpolating resampler is needed. A segment with no capture leaves a gap (NaN) instead of dropping
+         the sweep. The dB floor is now -300 dB.
+  36     2026-12-21. The output covers the span asked for, not the whole sample-rate band: a single capture, or a sweep
+         that fits in one segment, is cropped to the span (rounded up to a multiple of 1024 bins, centred) before it is
+         squeezed to 1024 points. Release 35 squeezed the whole band: at 240 kSps a 58.4 kHz span got only 250 of the
+         1024 points. New property output_frequency_range_hz. Release 35 was also stamped with the wrong date.
+  37     2026-12-22. A faster "real-time" display at narrow RBW. FFT lengths come from a ladder of multiples of 1024
+         that FFTW computes well (2, 3, 5 and 7 smooth), so a capture is never up to twice as long as the RBW needs:
+         5 Hz at 240 kSps needs 73,728 points (307 ms) where 131,072 (546 ms) was used. Single-capture spectra now
+         overlap (set_overlap(), automatic by default: a new spectrum about every 50 ms, at most 75% overlap), as in
+         a real-time analyser. A sweep that fits one segment runs as a single capture instead of retuning the LO
+         before every capture.
 """
 
-RELEASE = 34
-RELEASE_DATE = "2026-11-28"
+RELEASE = 37
+RELEASE_DATE = "2026-12-22"
 __version__ = str(RELEASE)
 
+import bisect
 import functools
 import logging
 import math
@@ -107,6 +138,11 @@ from dataclasses import dataclass, field, replace
 from typing import Any
 
 import numpy as np
+
+try:  # normal case: this file sits in a package (QtTinySA's `modules`) next to spectrum_helpers.py
+    from .spectrum_helpers import FFT_BACKEND, GRAPH_POINTS, FftEngine, resample_to_graph
+except ImportError:  # run as a plain module, e.g. from a test directory
+    from spectrum_helpers import FFT_BACKEND, GRAPH_POINTS, FftEngine, resample_to_graph
 
 try:
     import SoapySDR
@@ -146,7 +182,14 @@ DEFAULT_PRESET_SAMPLE_RATES: tuple[float, ...] = (
 # small fraction of a second, and this runs in its own OS process rather than competing with a GUI thread.
 # Override via set_max_fft_size() if your hardware needs a tighter or looser budget.
 MAX_FFT_SIZE = 1_048_576
-MIN_FFT_SIZE = 256
+# The smallest FFT used: the width of the graph (GRAPH_POINTS). A spectrum then never has to be stretched to fill the
+# graph -- interpolating 512 points up to 1024 measured a tone 0.5 dB low and 747 Hz out. The price: when the span is
+# under roughly 550-670 times the RBW (it depends on the Kaiser beta) the RBW shown is finer than the one asked for.
+MIN_FFT_SIZE = GRAPH_POINTS
+
+# How long the worker averages spectra before sending one, in milliseconds. 0 sends every capture. See
+# SoapyReceiverProcess.set_average_window_ms().
+DEFAULT_AVERAGE_WINDOW_MS = 50.0
 
 DEFAULT_KAISER_BETA = 10.5
 
@@ -202,16 +245,47 @@ def kaiser_enbw_factor(beta: float, reference_size: int = 8192) -> float:
     return float(reference_size * np.sum(w ** 2) / (np.sum(w) ** 2))
 
 
+def _seven_smooth(limit: int) -> list[int]:
+    """The integers up to `limit` with no prime factor above 7: 1, 2, 3 ... 9, 10, 12, 14, 15, 16, 18 ..."""
+    found = []
+    for n in range(1, limit + 1):
+        rest = n
+        for prime in (2, 3, 5, 7):
+            while rest % prime == 0:
+                rest //= prime
+        if rest == 1:
+            found.append(n)
+    return found
+
+
+# The FFT sizes used, in units of GRAPH_POINTS. Powers of two alone are 2x apart, so an RBW just past one would need
+# an FFT (and so a capture) up to twice as long as necessary; FFTW is just as quick on these 7-smooth lengths, and
+# neighbours are never more than 14% apart above 16 x GRAPH_POINTS. Every size is still a multiple of GRAPH_POINTS.
+_FFT_LADDER = _seven_smooth(16384)
+RBW_TOLERANCE = 0.005  # an achieved RBW up to 0.5% coarser than asked is accepted
+
+
 def needed_fft_size(
     rbw_hz: float, sample_rate: float, beta: float = DEFAULT_KAISER_BETA, min_fft_size: int = MIN_FFT_SIZE
 ) -> int:
     """
-    The power-of-two FFT length needed to achieve rbw_hz at sample_rate with a Kaiser window of this beta (see
-    kaiser_enbw_factor()), with no upper limit applied. This is the one place that relationship is written down;
-    everything else -- the cap check, which presets are usable, the layout -- is derived from it.
+    The FFT length needed to achieve rbw_hz at sample_rate with a Kaiser window of this beta (see
+    kaiser_enbw_factor()), with no upper limit applied: the smallest multiple of GRAPH_POINTS, from the ladder of
+    lengths FFTW computes well (_FFT_LADDER), that is long enough -- to within RBW_TOLERANCE, because a RBW that is a
+    fraction of a percent coarser than asked is worth less than a step up the ladder. This is the one place that
+    relationship is written down; everything else -- the cap check, which presets are usable, the layout -- is
+    derived from it.
     """
     ideal = (sample_rate / rbw_hz) * kaiser_enbw_factor(beta)
-    return max(min_fft_size, 1 << max(1, int(ideal - 1)).bit_length())
+    wanted = max(min_fft_size, math.ceil(ideal * (1.0 - RBW_TOLERANCE)))
+    units = bisect.bisect_left(_FFT_LADDER, -(-wanted // GRAPH_POINTS))
+    return _FFT_LADDER[units] * GRAPH_POINTS if units < len(_FFT_LADDER) else 1 << (wanted - 1).bit_length()
+
+
+def largest_fft_within(max_fft_size: int) -> int:
+    """The longest FFT of the ladder not exceeding max_fft_size (the cap itself if even the shortest is too long)."""
+    units = bisect.bisect_right(_FFT_LADDER, max_fft_size // GRAPH_POINTS) - 1
+    return _FFT_LADDER[units] * GRAPH_POINTS if units >= 0 else max_fft_size
 
 
 def calculate_fft_size(
@@ -232,7 +306,7 @@ def calculate_fft_size(
 
     fft_size = needed_fft_size(rbw_hz, sample_rate, beta, min_fft_size)
     if fft_size > max_fft_size:
-        achievable_rbw = (sample_rate / max_fft_size) * kaiser_enbw_factor(beta)
+        achievable_rbw = (sample_rate / largest_fft_within(max_fft_size)) * kaiser_enbw_factor(beta)
         raise ValueError(
             f"Requested RBW {rbw_hz:.1f} Hz is not achievable at a {sample_rate:.0f} Hz sample rate (span) "
             f"with Kaiser beta {beta:.2f} and a max FFT size of {max_fft_size}. The finest achievable RBW at "
@@ -338,7 +412,7 @@ class Layout:
     sample_rate: float
     fft_size: int
     num_segments: int
-    segment_span_nominal_hz: float
+    coverage_bins: int                           # bins the whole sweep covers; always a multiple of GRAPH_POINTS
     unconstrained: tuple[int, float]             # (num_segments, sample_rate)
 
 
@@ -356,6 +430,11 @@ def plan_layout(i: PlanInputs) -> Layout:
     With auto_couple off every rate is considered, so an RBW that can't be had raises ValueError instead. A span
     that was never asked for (a fresh receiver) is not a request: it simply becomes the widest rate that fits.
     ValueError also means that not even the smallest rate is fine enough (its message names the finest RBW there).
+
+    The layout also fixes how many bins the output covers (coverage_bins): the span or sweep range asked for, rounded up
+    to a multiple of GRAPH_POINTS and, for one segment, never more than its own band. With segments on whole-bin
+    offsets (segment_offsets()), that makes a composite exactly tiled, and every length the receiver produces --
+    FFT, composite, segments -- a multiple of GRAPH_POINTS, so resampling to the graph needs no interpolation.
     """
     fits = lambda rate: needed_fft_size(i.rbw, rate, i.beta) <= i.max_fft_size
     fitting = [r for r in i.presets if fits(r)]
@@ -363,15 +442,15 @@ def plan_layout(i: PlanInputs) -> Layout:
     if i.sweep is not None:
         total = i.sweep[1] - i.sweep[0]
         wanted = choose_sweep_segmentation(total, i.presets)
-        n, nominal, rate = choose_sweep_segmentation(total, pool) if pool else (1, 0.0, None)
+        n, _, rate = choose_sweep_segmentation(total, pool) if pool else (1, 0.0, None)
         unconstrained = (wanted[0], wanted[2])
     elif i.span is None:  # no span asked for, so nothing to fall short of: the widest rate that fits, strict or not
         rate = max(fitting, default=None)
-        n, nominal, unconstrained = 1, rate, (1, rate)
+        n, unconstrained = 1, (1, rate)
     else:
         wanted_rate = choose_sample_rate_for_span(i.span, i.presets)
         rate = max((r for r in pool if r <= wanted_rate), default=None)
-        n, nominal, unconstrained = 1, rate, (1, wanted_rate)
+        n, unconstrained = 1, (1, wanted_rate)
     try:  # the single place a refusal is raised; with rate None nothing fits, and the smallest rate says why
         fft_size = calculate_fft_size(
             i.rbw, rate if rate is not None else min(i.presets), i.beta, max_fft_size=i.max_fft_size
@@ -379,7 +458,7 @@ def plan_layout(i: PlanInputs) -> Layout:
     except ValueError as exc:
         hint = "" if i.auto_couple or rate is None else f" {_AUTO_COUPLE_HINT}"  # only when auto-couple would help
         raise ValueError(f"{exc}{hint}") from exc
-    return Layout(rate, fft_size, n, nominal, unconstrained)
+    return Layout(rate, fft_size, n, _coverage_bins(i, n, rate, fft_size), unconstrained)
 
 
 def describe_layout(i: PlanInputs, layout: Layout) -> str | None:
@@ -398,50 +477,98 @@ def describe_layout(i: PlanInputs, layout: Layout) -> str | None:
     )
 
 
-def compute_segment_crop_bins(fft_size: int, sample_rate: float, segment_span_nominal_hz: float) -> int:
+def _coverage_bins(i: PlanInputs, num_segments: int, sample_rate: float, fft_size: int) -> int:
     """
-    Number of bins to trim from each side of an internal segment boundary when stitching a composite sweep, so
-    the result has a precisely predictable total length regardless of rounding. 0 if segments tile exactly with
-    no overlap (sample_rate == segment_span_nominal_hz, the normal case when a sweep divides evenly into a
-    preset rate).
+    How many bins the output covers before it is squeezed to GRAPH_POINTS: the span (or sweep range) asked for, rounded
+    UP to a multiple of GRAPH_POINTS, which is at most 1,023 bins of extra coverage in total (not per segment). One
+    segment never covers more than its own fft_size, so a span narrower than the sample rate is cropped to it and the
+    graph shows the span, not the whole sample-rate band; with no span asked for it is the whole band. Several segments
+    cover the whole range, and at least one segment's worth. Being a multiple of GRAPH_POINTS keeps every length the
+    receiver produces a multiple of it, so the graph resampling needs no interpolation anywhere.
     """
-    excess_hz = sample_rate - segment_span_nominal_hz
-    if excess_hz <= 0:
-        return 0
-    bin_spacing = sample_rate / fft_size
-    return max(0, round((excess_hz / 2.0) / bin_spacing))
+    if i.sweep is not None:
+        wanted_hz = i.sweep[1] - i.sweep[0]
+    elif i.span is not None:
+        wanted_hz = i.span
+    else:
+        return fft_size  # no span asked for: the whole band
+    needed = math.ceil(wanted_hz * fft_size / sample_rate - 1e-9)  # bins the span or range occupies
+    covered = -(-needed // GRAPH_POINTS) * GRAPH_POINTS
+    return min(fft_size, covered) if num_segments == 1 else max(fft_size, covered)
 
 
-def composite_slice(index: int, num_segments: int, fft_size: int, crop_bins: int) -> tuple[int, int]:
+def segment_offsets(num_segments: int, fft_size: int, coverage_bins: int) -> list[int]:
     """
-    The (lo, hi) bin range kept from segment `index` when stitching a composite sweep: crop_bins are trimmed only
-    where a segment meets a neighbour, never from the outer edges of the whole sweep. A lone segment therefore
-    keeps everything -- it has no neighbours (this used to be treated as "the first segment" and had its top edge
-    trimmed, so a single-segment composite came out shorter than composite_size promised).
+    Where each segment's first bin sits within the output window: evenly spread, on whole bins, the first at 0 and the
+    last ending exactly at coverage_bins. Because every offset is a whole number of bins, neighbouring segments' bins
+    line up exactly, and the stitched sweep has one uniform frequency axis. A lone segment sits centred in the window,
+    so its offset is negative when the window is narrower than the segment (a span cropped from the band).
     """
-    lo = 0 if index == 0 else crop_bins
-    hi = fft_size if index == num_segments - 1 else fft_size - crop_bins
-    return lo, hi
+    if num_segments == 1:
+        return [(coverage_bins - fft_size) // 2]
+    reach = coverage_bins - fft_size
+    return [(k * reach + (num_segments - 1) // 2) // (num_segments - 1) for k in range(num_segments)]
 
 
-def compute_composite_size(fft_size: int, num_segments: int, crop_bins: int) -> int:
+def composite_slice(index: int, offsets: list[int], fft_size: int, coverage_bins: int) -> tuple[int, int]:
     """
-    Total length of a composite spectrum built from num_segments segments of fft_size bins each, with crop_bins
-    trimmed from each side of every internal (not outer) segment boundary. Reduces to fft_size when
-    num_segments is 1, matching ordinary (non-sweep) single-capture mode.
+    The (lo, hi) bins of segment `index` that the output keeps. Where two neighbours overlap, one keeps the first half
+    of the overlap and the other the second, so every bin of the sweep is kept exactly once. Whatever falls outside the
+    output window [0, coverage_bins) is dropped: that is how a lone segment is cropped to the span asked for.
     """
-    if num_segments <= 1:
-        return fft_size
-    return num_segments * fft_size - (num_segments - 1) * 2 * crop_bins
+    lo, hi = 0, fft_size
+    if index > 0:
+        overlap = fft_size - (offsets[index] - offsets[index - 1])
+        lo = overlap - overlap // 2
+    if index < len(offsets) - 1:
+        overlap = fft_size - (offsets[index + 1] - offsets[index])
+        hi = fft_size - overlap // 2
+    return max(lo, -offsets[index]), min(hi, coverage_bins - offsets[index])
 
 
-def compute_spectrum(iq: np.ndarray, window: np.ndarray) -> np.ndarray:
-    """Apply the (coherent-gain-normalized) window, FFT, and convert to dB: 20*log10(|FFT(iq*window)|/N)."""
-    windowed = iq * window
-    spectrum = np.fft.fftshift(np.fft.fft(windowed))
-    n = len(spectrum)
-    power = 20 * np.log10(np.abs(spectrum) / n + 1e-20)
-    return power.astype(np.float32)
+def sweep_left_edge_hz(start_hz: float, stop_hz: float, layout: Layout) -> float:
+    """Frequency of the first bin of the whole sweep: the extra coverage is split evenly either side of the range."""
+    bin_hz = layout.sample_rate / layout.fft_size
+    return start_hz - (layout.coverage_bins * bin_hz - (stop_hz - start_hz)) / 2
+
+
+def sweep_segment_centers_hz(start_hz: float, stop_hz: float, layout: Layout) -> list[float]:
+    """The centre frequency each segment is tuned to."""
+    bin_hz = layout.sample_rate / layout.fft_size
+    left = sweep_left_edge_hz(start_hz, stop_hz, layout)
+    offsets = segment_offsets(layout.num_segments, layout.fft_size, layout.coverage_bins)
+    return [left + (p + layout.fft_size / 2) * bin_hz for p in offsets]
+
+
+class TraceAverager:
+    """
+    Sums the power spectra |X|^2 captured in an averaging window, one row per segment, and gives their mean. It counts
+    only the captures that really happened, so a window with few captures is not biased low, and a segment with none has
+    no mean at all (the caller turns that into a gap). Averaging in linear power is what gives the right noise level:
+    the mean of dB values reads 2.5 dB too low on noise.
+    """
+
+    def __init__(self, num_segments: int, fft_size: int):
+        self._sum = np.zeros((num_segments, fft_size), dtype=np.float32)
+        self._count = np.zeros(num_segments, dtype=np.int64)
+
+    @property
+    def total(self) -> int:
+        """Captures added since the last reset, over all segments."""
+        return int(self._count.sum())
+
+    def add(self, segment: int, power: np.ndarray) -> None:
+        self._sum[segment] += power
+        self._count[segment] += 1
+
+    def mean(self, segment: int) -> np.ndarray | None:
+        """The mean power of this segment's captures, or None if it had none."""
+        count = self._count[segment]
+        return self._sum[segment] / count if count else None
+
+    def reset(self) -> None:
+        self._sum.fill(0.0)
+        self._count.fill(0)
 
 
 def list_devices() -> list[SoapyDeviceInfo]:
@@ -588,8 +715,8 @@ class _ReceiverWorker:
         self._event_queue.put((
             "status",
             f"Opened {self._s['driver']} device, streaming at {self._s['sample_rate']:.0f} Sps, "
-            f"FFT size {self._s['fft_size']}, Kaiser beta {self._s['kaiser_beta']:.2f} "
-            f"(soapy_receiver_mp release {RELEASE})",
+            f"FFT size {self._s['fft_size']} ({FFT_BACKEND}), Kaiser beta {self._s['kaiser_beta']:.2f}, "
+            f"averaging {self._s['average_window_ms']:g} ms (soapy_receiver_mp release {RELEASE})",
         ))
 
     def _close_device(self) -> None:
@@ -980,14 +1107,13 @@ class _ReceiverWorker:
 
         try:
             fft_size = self._s["fft_size"]
-            window = make_window(fft_size, self._s["kaiser_beta"])
+            engine = FftEngine(fft_size, make_window(fft_size, self._s["kaiser_beta"]))
             read_buf = np.zeros(fft_size, dtype=np.complex64)
-            sample_rate = self._s["sample_rate"]
 
             if self._s.get("sweep_active"):
-                self._run_sweep_loop(fft_size, window, read_buf, sample_rate)
+                self._run_sweep_loop(engine, read_buf)
             else:
-                self._run_single_loop(fft_size, window, read_buf, sample_rate)
+                self._run_single_loop(engine, read_buf)
         except Exception as exc:
             # Without this the exception would escape run() and the parent would only ever learn that the worker
             # stopped -- the reason would go to the child's stderr, which an application typically never sees.
@@ -998,41 +1124,51 @@ class _ReceiverWorker:
             self._event_queue.put(("status", "SoapySDR receiver process stopped"))
             self._finished_event.set()
 
-    def _capture_block(self, fft_size: int, window: np.ndarray, read_buf: np.ndarray) -> np.ndarray | None:
+    def _read_samples(self, out: np.ndarray) -> int:
         """
-        Fill read_buf with fft_size IQ samples via readStream(), apply software DC removal if configured, and
-        return the computed power spectrum (before calibration correction or any sweep-mode cropping). Returns
-        None on timeout, an unrecoverable readStream error, or if stop_event fires mid-read -- callers should
-        treat None as "skip this capture, try again" (or, in composite sweep mode, "discard this whole cycle").
+        Fill `out` from the stream with readStream() and return how many samples it got: all of them, unless a
+        timeout, an unrecoverable readStream error or a stop request cut it short.
         """
-        n_collected = 0
-        timed_out = False
-        while n_collected < fft_size:
-            sr = self._device.readStream(
-                self._rx_stream, [read_buf[n_collected:]], fft_size - n_collected, timeoutUs=200_000,
-            )
+        want, got = len(out), 0
+        while got < want:
+            sr = self._device.readStream(self._rx_stream, [out[got:]], want - got, timeoutUs=200_000)
             if sr.ret > 0:
-                n_collected += sr.ret
+                got += sr.ret
             elif sr.ret == SoapySDR.SOAPY_SDR_TIMEOUT:
-                timed_out = True
                 break
             elif sr.ret == SoapySDR.SOAPY_SDR_OVERFLOW:
                 logger.debug("SoapySDR overflow, continuing")
                 continue
             else:
                 self._event_queue.put(("error", f"SoapySDR readStream error: {sr.ret}"))
-                timed_out = True
                 break
             if self._stop_event.is_set():
-                return None
+                break
+        return got
 
-        if self._stop_event.is_set() or timed_out or n_collected < fft_size:
+    def _capture_block(self, engine: FftEngine, read_buf: np.ndarray) -> np.ndarray | None:
+        """
+        Fill read_buf with engine.fft_size IQ samples, apply software DC removal if configured, and return the power
+        spectrum |X|^2 (unshifted and unscaled -- see FftEngine.power(); the array is reused, so use it before the next
+        capture). Returns None on timeout, an unrecoverable readStream error, or a stop request; callers treat None as
+        "this capture is missing" and carry on. Used by the sweep loop, where every visit is a fresh capture.
+        """
+        if self._read_samples(read_buf) < engine.fft_size or self._stop_event.is_set():
             return None
-
-        iq = read_buf.copy()
         if self._s["dc_offset_mode"] in ("software", "both"):
-            iq = iq - np.mean(iq)
-        return compute_spectrum(iq, window)
+            read_buf -= np.mean(read_buf)  # in place: the next capture rewrites read_buf in full
+        return engine.power(read_buf)
+
+    def _hop_samples(self, fft_size: int, sample_rate: float) -> int:
+        """
+        Samples between successive spectra in single-capture mode (see set_overlap()). Automatic: a new spectrum about
+        every 50 ms, but never fewer than a quarter of a window of new samples, and never more than a whole window.
+        """
+        overlap = self._s.get("overlap")
+        if overlap is None:
+            window_s = fft_size / sample_rate
+            return max(1, round(min(window_s, max(window_s / 4, 0.05)) * sample_rate))
+        return max(1, min(fft_size, round(fft_size * (1.0 - overlap))))
 
     def _emit(self, freqs: np.ndarray, power: np.ndarray) -> None:
         """Queue one (freqs, power, timestamp, port_in_use) item -- to calibration_queue while the TSG is
@@ -1044,113 +1180,123 @@ class _ReceiverWorker:
         except Exception:
             logger.exception("Failed to enqueue spectrum data")
 
-    def _run_single_loop(
-        self, fft_size: int, window: np.ndarray, read_buf: np.ndarray, sample_rate: float
-    ) -> None:
-        """Ordinary single-frequency acquisition: one capture per iteration at self._s["center_freq"], which
-        may change live between iterations (see set_center_frequency())."""
-        center_freq = self._s["center_freq"]
-        freqs = np.fft.fftshift(np.fft.fftfreq(fft_size, d=1.0 / sample_rate)) + center_freq
-        freqs = freqs.astype(np.float64)
+    def _send_average(self, averager: TraceAverager, centers: list[float]) -> None:
+        """
+        Build the one spectrum that is sent for this averaging window, and queue it. Each segment's mean power is scaled
+        to |X/N|^2 (0 dB is a full-scale tone) and put in frequency order. The segments are then joined -- stitched into
+        a composite, or whole, as set_sweep() says -- and the lot is squeezed to GRAPH_POINTS by peak detection (done in
+        linear power, which keeps the strongest sample exactly), converted to dB with a floor, and corrected by the
+        amplitude calibration table. A segment with no capture contributes NaN, which the squeeze and everything
+        downstream ignore. `centers` are where each segment actually is (the LO may have locked beside the one asked
+        for).
+        """
+        fft_size, sample_rate = self._s["fft_size"], self._s["sample_rate"]
+        offsets = segment_offsets(len(centers), fft_size, self._s["coverage_bins"])
+        crop = self._s["sweep_output_mode"] == "composite" or len(centers) == 1  # a lone segment is cropped to the span
+        axis = (np.arange(fft_size) - fft_size // 2) * (sample_rate / fft_size)  # each bin's offset from its centre
+        scale = 1.0 / fft_size ** 2
+        powers, freqs = [], []
+        for i, center in enumerate(centers):
+            mean = averager.mean(i)
+            power = np.fft.fftshift(mean) * scale if mean is not None else np.full(fft_size, np.nan, dtype=np.float32)
+            freq = center + axis
+            if crop:
+                lo, hi = composite_slice(i, offsets, fft_size, self._s["coverage_bins"])
+                power, freq = power[lo:hi], freq[lo:hi]
+            powers.append(power)
+            freqs.append(freq)
+        if len(centers) > 1:
+            all_freqs, all_power = np.concatenate(freqs), np.concatenate(powers)
+        else:
+            all_freqs, all_power = freqs[0], powers[0]
+        out_freqs, out_power = resample_to_graph(all_freqs, all_power)
+        power_db = 10.0 * np.log10(np.maximum(out_power, 1e-30))  # NaN stays NaN
+        cal_freqs = self._s.get("cal_freqs_hz")
+        cal_offsets = self._s.get("cal_offsets_db")
+        if cal_freqs is not None and cal_offsets is not None:
+            power_db = power_db - np.interp(out_freqs, cal_freqs, cal_offsets).astype(np.float32)
+        self._emit(out_freqs, power_db.astype(np.float32))
 
+    def _run_single_loop(self, engine: FftEngine, read_buf: np.ndarray) -> None:
+        """
+        Single-capture mode: read samples continuously and form a spectrum from the latest fft_size of them every `hop`
+        samples, so successive spectra overlap as in a real-time analyser (see set_overlap()); average them over the
+        averaging window and send each average (see _send_average()). center_frequency can change while running
+        (set_center_frequency()), and the loopback tone (TSG) can be switched on or off: either way the window of
+        samples and the average in progress describe something else, so both are thrown away and a whole new window
+        is read.
+        """
+        fft_size = engine.fft_size
+        hop = self._hop_samples(fft_size, self._s["sample_rate"])
+        window_s = self._s["average_window_ms"] / 1000.0
+        averager = TraceAverager(1, fft_size)
+        ring = read_buf  # the latest fft_size samples
+        work = np.empty(fft_size, dtype=np.complex64)
+        filled = 0
+        center_freq = self._s["center_freq"]
+        tsg_was_active = self._tsg_active
+        last_sent = time.monotonic()
         while not self._stop_event.is_set():
             self._drain_commands()
+            if self._s["center_freq"] != center_freq or self._tsg_active != tsg_was_active:
+                center_freq, tsg_was_active = self._s["center_freq"], self._tsg_active
+                averager.reset()
+                filled = 0
+                last_sent = time.monotonic()
+            if filled == fft_size:  # steady state: slide the window on by one hop
+                ring[:fft_size - hop] = ring[hop:]
+                filled = fft_size - hop
+            filled += self._read_samples(ring[filled:])
+            if filled < fft_size:
+                continue  # timed out or stopping: not a whole window yet
+            if self._s["dc_offset_mode"] in ("software", "both"):
+                np.subtract(ring, np.mean(ring), out=work)
+                averager.add(0, engine.power(work))
+            else:
+                averager.add(0, engine.power(ring))
+            if averager.total and time.monotonic() - last_sent >= window_s:
+                self._send_average(averager, [center_freq])
+                averager.reset()
+                last_sent = time.monotonic()
 
-            if self._s["center_freq"] != center_freq:
-                center_freq = self._s["center_freq"]
-                freqs = np.fft.fftshift(np.fft.fftfreq(fft_size, d=1.0 / sample_rate)) + center_freq
-                freqs = freqs.astype(np.float64)
-
-            if self._device is None or self._rx_stream is None:
-                time.sleep(IDLE_POLL_INTERVAL_S)
-                continue
-
-            power = self._capture_block(fft_size, window, read_buf)
-            if power is None:
-                continue
-
-            cal_freqs = self._s.get("cal_freqs_hz")
-            cal_offsets = self._s.get("cal_offsets_db")
-            if cal_freqs is not None and cal_offsets is not None:
-                power = power - np.interp(freqs, cal_freqs, cal_offsets).astype(np.float32)
-
-            self._emit(freqs, power)
-
-    def _run_sweep_loop(
-        self, fft_size: int, window: np.ndarray, read_buf: np.ndarray, sample_rate: float
-    ) -> None:
+    def _run_sweep_loop(self, engine: FftEngine, read_buf: np.ndarray) -> None:
         """
-        Multi-segment sweep: repeatedly steps through every segment's center frequency, capturing one block per
-        segment. Segment layout (centers, per-segment frequency axes, crop amount for composite mode) is fixed
-        for the lifetime of a configured sweep -- live retuning isn't supported while sweeping, so none of this
-        needs to be recomputed mid-loop the way the single-capture path's freqs axis does.
-
-        The one exception: if the LO can't lock at a segment's planned center and _apply_frequency() retunes
-        nearby instead, that segment's bins are labeled with the frequency actually tuned (so its axis stays
-        truthful) and a status message is queued. In composite mode the array length is still exactly
-        composite_size (the crop is a fixed bin count), but seam tiling is no longer guaranteed perfect at that
-        segment's edges: if the retune offset exceeds the overlap margin there, the stitched frequency axis can
-        show a small gap or a tiny backward step at that seam. Accepted deliberately -- discarding the whole
-        cycle instead would mean a persistently unlockable frequency never produces any composite output.
+        Sweep mode: visit each segment in turn (retune, capture), and at the end of a sweep, if the averaging window
+        has elapsed, send the average of the sweeps since the last one (see _send_average()). A segment that can't be
+        tuned or captured simply has no capture that sweep: averages count only the captures there are, and a segment
+        with none leaves a gap in what is sent, instead of the whole sweep being lost. Live retuning isn't supported
+        while sweeping.
         """
-        start_hz = self._s["sweep_start_hz"]
-        num_segments = self._s["num_segments"]
-        segment_span_nominal = self._s["segment_span_nominal_hz"]
-        output_mode = self._s["sweep_output_mode"]
-        crop_bins = compute_segment_crop_bins(fft_size, sample_rate, segment_span_nominal)
-
-        segment_centers = [start_hz + segment_span_nominal * (i + 0.5) for i in range(num_segments)]
-        segment_freqs = [
-            (np.fft.fftshift(np.fft.fftfreq(fft_size, d=1.0 / sample_rate)) + c).astype(np.float64)
-            for c in segment_centers
-        ]
-
+        window_s = self._s["average_window_ms"] / 1000.0
+        planned = list(self._s["segment_centers_hz"])
+        centers = list(planned)  # where each segment actually is: the LO may lock nearby (see _apply_frequency())
+        averager = TraceAverager(len(planned), engine.fft_size)
+        tsg_was_active = self._tsg_active
+        last_sent = time.monotonic()
         while not self._stop_event.is_set():
-            composite_power_parts: list[np.ndarray] = []
-            composite_freqs_parts: list[np.ndarray] = []
-            cycle_ok = True
-
-            for i, center_freq in enumerate(segment_centers):
+            self._drain_commands()
+            if self._tsg_active != tsg_was_active:
+                tsg_was_active = self._tsg_active
+                averager.reset()
+                last_sent = time.monotonic()
+            captured = False
+            for i, center in enumerate(planned):
                 if self._stop_event.is_set():
                     return
-                self._drain_commands()
-
-                if self._device is None or self._rx_stream is None:
-                    time.sleep(IDLE_POLL_INTERVAL_S)
-                    cycle_ok = False
+                actual = self._apply_frequency(center)
+                if actual is None:
                     continue
-
-                actual_center = self._apply_frequency(center_freq)
-                if actual_center is None:
-                    cycle_ok = False  # tuning failed even after retries -- treat like any other failed capture
-                    continue
-                power = self._capture_block(fft_size, window, read_buf)
-                if power is None:
-                    cycle_ok = False
-                    continue
-
-                if actual_center == center_freq:
-                    freqs = segment_freqs[i]
-                else:
-                    # The LO couldn't lock at the planned center and retuned nearby (see _apply_frequency()):
-                    # label this segment's bins with the frequency actually tuned, not the one planned.
-                    freqs = (
-                        np.fft.fftshift(np.fft.fftfreq(fft_size, d=1.0 / sample_rate)) + actual_center
-                    ).astype(np.float64)
-                cal_freqs = self._s.get("cal_freqs_hz")
-                cal_offsets = self._s.get("cal_offsets_db")
-                if cal_freqs is not None and cal_offsets is not None:
-                    power = power - np.interp(freqs, cal_freqs, cal_offsets).astype(np.float32)
-
-                if output_mode == "segments":
-                    self._emit(freqs, power)
-                elif cycle_ok:
-                    lo, hi = composite_slice(i, num_segments, fft_size, crop_bins)
-                    composite_freqs_parts.append(freqs[lo:hi])
-                    composite_power_parts.append(power[lo:hi])
-
-            if output_mode == "composite" and cycle_ok and composite_power_parts and not self._stop_event.is_set():
-                self._emit(np.concatenate(composite_freqs_parts), np.concatenate(composite_power_parts))
+                centers[i] = actual
+                power = self._capture_block(engine, read_buf)
+                if power is not None:
+                    averager.add(i, power)
+                    captured = True
+            if averager.total and time.monotonic() - last_sent >= window_s:
+                self._send_average(averager, centers)
+                averager.reset()
+                last_sent = time.monotonic()
+            elif not captured:
+                time.sleep(0.05)  # nothing could be tuned or captured this sweep: don't spin
 
 
 def _worker_main(
@@ -1227,6 +1373,8 @@ class SoapyReceiverProcess:
         self._inputs = PlanInputs(presets=tuple(sorted(DEFAULT_PRESET_SAMPLE_RATES)))
         self._layout = plan_layout(self._inputs)
         self._note: str | None = None  # how the layout departs from what was asked, so _change() reports changes only
+        self._average_window_ms: float = DEFAULT_AVERAGE_WINDOW_MS
+        self._overlap: float | None = None  # None: automatic
         self._bandwidth: float | None = None
         self._rx_gain: float | None = None
         self._rx_agc: bool = False
@@ -1311,36 +1459,32 @@ class SoapyReceiverProcess:
         return message
 
     def set_span(self, span_hz: float) -> str | None:
-        """Single-capture span in Hz, rounded up to a preset sample rate. Ends any sweep. See plan_layout()."""
+        """
+        Single-capture span in Hz. The sample rate is the preset that covers it (see plan_layout()); what is sent is
+        cropped to the span, rounded up to a multiple of 1024 bins and centred on the centre frequency, and squeezed to
+        output_size points -- so the graph shows the span, not the whole sample-rate band. Ends any sweep.
+        """
         self._check_idle("span")
         return self._change(span=float(span_hz), sweep=None)
 
     def set_sweep(self, start_hz: float, stop_hz: float, output_mode: str = "segments") -> str | None:
         """
-        Configure a multi-segment sweep from start_hz to stop_hz, for spans wider than any single preset sample
-        rate can capture in one block (and usable for any span: one segment is just a single capture). The
-        segments are planned by choose_sweep_segmentation() -- fewest segments, or one preset tier finer if that
-        fits the span better -- restricted, while auto-couple is on, to the sample rates at which the RBW is
-        achievable (see plan_layout()). The sweep retunes between segments and either emits each segment
-        separately (output_mode="segments", the default -- closer to how a normal swept-tuned spectrum analyzer
-        behaves) or stitches them into one fixed-length composite spectrum per full sweep cycle
-        (output_mode="composite").
+        Configure a multi-segment sweep from start_hz to stop_hz (one segment is just a single capture). Segments are
+        planned by choose_sweep_segmentation() -- fewest segments, or one preset tier finer if that fits the span
+        better -- restricted, while auto-couple is on, to the sample rates at which the RBW is achievable (see
+        plan_layout()). The sweep retunes between segments, and the worker sends ONE spectrum per averaging window (see
+        set_average_window_ms()): output_size points wide, covering the whole sweep, squeezed by peak detection so a
+        narrow carrier keeps its true height and place. output_mode decides how the segments are joined first:
+          "segments" (the default): joined as captured, overlaps included, so the sweep is num_segments * fft_size bins
+              before squeezing, and the frequency axis steps back at each overlap.
+          "composite": stitched, with the overlap between neighbours dropped, so every bin of the sweep appears once and
+              the frequency axis rises uniformly.
+        A segment with no capture in a window leaves a gap (NaN) there. A sweep that fits in one segment is cropped to
+        the range asked for too, not shown as the whole sample-rate band.
 
-        set_rbw() may come before or after this; the layout is the same either way. Query num_segments,
-        segment_span_hz, fft_size and (for composite mode) composite_size after both, to size things on your side
-        before start() -- all of them are pure functions of the current settings and need no running worker.
-
-        Segments mode: each data_queue item is one full captured segment (freqs, power, timestamp, port_in_use),
-        the same 4-tuple shape as always -- including a small amount of overlap at segment edges if the chosen
-        sample rate is wider than the nominal per-segment slice, since each segment's own freqs array already
-        shows where it sits, so no extra fields are needed to place it. If one segment's capture times out in a
-        given cycle, the others are still emitted; composite mode instead drops that whole cycle's composite
-        rather than emit a short array (see _run_sweep_loop()).
-
-        Composite mode: segments are cropped at internal boundaries before concatenating, so the composite's
-        length is fixed and known ahead of time regardless of rounding; the outer edges of the first and last
-        segment are left uncropped, so the composite's actual frequency coverage (see
-        composite_frequency_range_hz) is very slightly wider than [start_hz, stop_hz], never narrower.
+        set_rbw() may come before or after this; the layout is the same either way. Query num_segments, segment_span_hz,
+        fft_size and composite_size after both, to see the plan before start() -- all of them are pure functions of the
+        current settings and need no running worker.
 
         Live center_frequency retuning and RF/NCO offset tuning are not supported while a sweep is configured --
         set_center_frequency() is ignored (logged) during a sweep, and set_offset_tuning() has no effect.
@@ -1392,6 +1536,61 @@ class SoapyReceiverProcess:
         if max_fft_size < MIN_FFT_SIZE:
             raise ValueError(f"max_fft_size must be >= MIN_FFT_SIZE ({MIN_FFT_SIZE}), got {max_fft_size}")
         return self._change(max_fft_size=int(max_fft_size))
+
+    @property
+    def output_size(self) -> int:
+        """
+        Length of every spectrum the receiver puts on data_queue: always GRAPH_POINTS (1024), in every mode. Size your
+        max/min hold and waterfall arrays from this, not from fft_size or composite_size.
+        """
+        return GRAPH_POINTS
+
+    @property
+    def average_window_ms(self) -> float:
+        """The averaging window set by set_average_window_ms()."""
+        return self._average_window_ms
+
+    def set_average_window_ms(self, window_ms: float) -> None:
+        """
+        How long the worker averages captures before sending one spectrum, in milliseconds (default 50; your GUI update
+        interval is a natural value). 0 sends every capture -- in a sweep, every sweep. Averaging is in linear power and
+        counts only the captures that really happened, so a short window is not biased low. A segment with no capture in
+        a window comes out as a gap (NaN) in what is sent, so max/min hold and averages that ignore NaN (np.fmax,
+        np.fmin, np.nanmean) skip it, and the rest of the sweep is still sent. Takes effect at the next start().
+        """
+        self._check_idle("average window")
+        if window_ms < 0:
+            raise ValueError("window_ms must be >= 0 (0 sends every capture)")
+        self._average_window_ms = float(window_ms)
+
+    def _single_segment_sweep(self) -> bool:
+        return self._inputs.sweep is not None and self._layout.num_segments == 1
+
+    @property
+    def overlap(self) -> float | None:
+        """The overlap set by set_overlap(): None means automatic."""
+        return self._overlap
+
+    def set_overlap(self, overlap: float | None) -> None:
+        """
+        How much successive spectra overlap in single-capture mode (and in a sweep that fits one segment): the fraction,
+        0 to 0.95, of each FFT window that was already in the previous one.
+
+        The RBW fixes how much data one spectrum needs -- about 1.5 / RBW seconds, so 0.3 s at 5 Hz -- but not how
+        often a spectrum can be shown. A real-time spectrum analyser makes a new spectrum every fraction of a window,
+        each sharing most of its samples with the last, and so updates smoothly at any RBW. This does the same.
+        None (the default) is automatic: when a window is longer than 50 ms a new spectrum is made about every 50 ms,
+        with at least a quarter of the window new (at most 75% overlap); shorter windows are not overlapped. 0 gives a
+        whole new window for every spectrum.
+
+        Overlapped spectra share data, so averaging N of them reduces noise less than N independent captures would;
+        levels are unaffected. Not used in sweeps of several segments, where each visit is a fresh capture. Takes
+        effect at the next start().
+        """
+        self._check_idle("overlap")
+        if overlap is not None and not 0.0 <= overlap <= 0.95:
+            raise ValueError("overlap must be None (automatic) or between 0 and 0.95")
+        self._overlap = None if overlap is None else float(overlap)
 
     def set_rx_gain(self, gain_db: float | None, stage: str | None = None) -> None:
         """
@@ -1531,55 +1730,50 @@ class SoapyReceiverProcess:
     @property
     def composite_size(self) -> int:
         """
-        Length of the stitched array a composite-mode sweep emits. Computed the same way regardless of which
-        output_mode set_sweep() was actually given -- it tells you what a composite WOULD be even while
-        "segments" mode is configured, which is occasionally useful (e.g. deciding whether to switch modes) but
-        is NOT the length of what you'll actually receive from data_queue in segments mode.
+        How many bins the output covers before it is squeezed to output_size: the span (or sweep range) rounded up to a
+        multiple of GRAPH_POINTS, never more than the whole band for a single capture. It is the length a composite
+        sweep is stitched to. In segments mode with several segments the joined length is num_segments * fft_size
+        instead, since the segments are not cropped. You rarely need either: what arrives on data_queue is always
+        output_size long. Pure function of the current settings, so safe to query before start().
+        """
+        return self._layout.coverage_bins
 
-        In "segments" mode, every item received is a full, uncropped single segment -- always exactly fft_size
-        long, never composite_size. The two are not related by a simple division (composite_size has every
-        internal-boundary overlap removed; segments don't), so don't derive one from the other -- use fft_size
-        directly for segment length, composite_size only when output_mode="composite".
-
-        Reduces to fft_size when num_segments is 1 (no sweep configured), since there's nothing to crop/stitch.
-        Pure function of current settings -- safe to query before start(), so you can size a display buffer
-        ahead of time regardless of which mode you're using.
+    @property
+    def output_frequency_range_hz(self) -> tuple[float, float]:
+        """
+        Frequency of the first and last bin that the output covers, in every mode: the span or sweep range asked for,
+        widened a little (by at most 1,023 bins in total) because the coverage is a multiple of GRAPH_POINTS bins. The
+        last bin sits one bin below the top edge, as for any even-length FFT.
         """
         layout = self._layout
-        crop_bins = compute_segment_crop_bins(layout.fft_size, layout.sample_rate, layout.segment_span_nominal_hz)
-        return compute_composite_size(layout.fft_size, layout.num_segments, crop_bins)
+        bin_hz = layout.sample_rate / layout.fft_size
+        if self._inputs.sweep is None:
+            left = self._center_freq - layout.coverage_bins * bin_hz / 2
+        else:
+            left = sweep_left_edge_hz(self._inputs.sweep[0], self._inputs.sweep[1], layout)
+        return (left, left + (layout.coverage_bins - 1) * bin_hz)
 
     @property
     def composite_frequency_range_hz(self) -> tuple[float, float] | None:
         """
-        Actual frequency coverage of a composite-mode sweep's output -- slightly wider than the requested
-        [start_hz, stop_hz] passed to set_sweep(), since the outer edges of the first/last segment are left
-        uncropped rather than clipped. None if no sweep is configured.
-
-        Computed directly from the first/last segment's own uncropped outer bin, matching exactly what the
-        worker actually emits -- not reconstructed via crop_bins*bin_spacing, which would disagree with it by a
-        rounding error (crop_bins is a rounded integer bin count; the true half-width excess,
-        (sample_rate - segment_span_nominal_hz)/2, generally isn't a whole number of bins). The lower and upper
-        edges also aren't symmetric around each endpoint's own center: fftshift(fftfreq(...)) for an even-length
-        FFT runs from exactly -sample_rate/2 up to +sample_rate/2 - bin_spacing (one bin short), since there's
-        one more negative-frequency bin than positive by convention -- confirmed empirically, not just derived.
+        Frequency coverage of the whole sweep as (first bin, last bin). A little wider than the [start_hz, stop_hz]
+        given to set_sweep(): the coverage is rounded up to a multiple of GRAPH_POINTS bins and the extra is split
+        evenly either side. The last bin sits one bin below the top edge, as for any even-length FFT. None if no sweep
+        is configured.
         """
         if self._inputs.sweep is None:
             return None
         start_hz, stop_hz = self._inputs.sweep
         layout = self._layout
-        bin_spacing = layout.sample_rate / layout.fft_size
-        half_excess_hz = (layout.sample_rate - layout.segment_span_nominal_hz) / 2.0
-        return (start_hz - half_excess_hz, stop_hz + half_excess_hz - bin_spacing)
+        left = sweep_left_edge_hz(start_hz, stop_hz, layout)
+        return (left, left + (layout.coverage_bins - 1) * layout.sample_rate / layout.fft_size)
 
     @property
     def segment_centers_hz(self) -> list[float]:
-        """Center frequency of each segment in a configured sweep; [center_freq] outside of sweep mode."""
+        """Centre frequency of each segment ([center_freq] outside sweep mode) -- see sweep_segment_centers_hz()."""
         if self._inputs.sweep is None:
             return [self._center_freq]
-        start_hz = self._inputs.sweep[0]
-        nominal_hz = self._layout.segment_span_nominal_hz
-        return [start_hz + nominal_hz * (i + 0.5) for i in range(self._layout.num_segments)]
+        return sweep_segment_centers_hz(self._inputs.sweep[0], self._inputs.sweep[1], self._layout)
 
     def set_amplitude_calibration(self, freqs_hz: np.ndarray, offsets_db: np.ndarray) -> None:
         """
@@ -1635,12 +1829,16 @@ class SoapyReceiverProcess:
             "device_args": dict(self._device_args),
             "port_in_use": self._port_in_use,
             "tx_channel": self._tx_channel,
-            "center_freq": self._center_freq,
-            "sweep_active": self._inputs.sweep is not None,
+            # A sweep that fits one segment is simply a single capture: no retuning every cycle, and overlapped spectra.
+            "center_freq": self.segment_centers_hz[0] if self._single_segment_sweep() else self._center_freq,
+            "sweep_active": self._inputs.sweep is not None and not self._single_segment_sweep(),
             "sweep_start_hz": self._inputs.sweep[0] if self._inputs.sweep else None,
             "sweep_stop_hz": self._inputs.sweep[1] if self._inputs.sweep else None,
             "num_segments": self._layout.num_segments,
-            "segment_span_nominal_hz": self._layout.segment_span_nominal_hz,
+            "coverage_bins": self._layout.coverage_bins,
+            "segment_centers_hz": self.segment_centers_hz,
+            "average_window_ms": self._average_window_ms,
+            "overlap": self._overlap,
             "sweep_output_mode": self._inputs.output_mode,
             "sample_rate": self._layout.sample_rate,
             "bandwidth": self._bandwidth,
@@ -1754,11 +1952,8 @@ class SoapyReceiverProcess:
     @property
     def fft_size(self) -> int:
         """
-        The currently computed FFT size, as last set by set_rbw() -- or the constructor's default if set_rbw()
-        hasn't been called yet. This is the length of each individual capture: every data_queue item outside of
-        sweep mode, and every segment in "segments" sweep mode -- but NOT a composite-mode sweep's output, which
-        is composite_size instead (see its docstring for why the two aren't simply related by num_segments).
-        Purely a parent-side computed value; safe to read at any time, including before start() is ever called,
-        since it never depends on the worker process being alive.
+        The FFT size: the length of each individual capture, before averaging and squeezing to output_size. Always a
+        multiple of GRAPH_POINTS. Purely a parent-side computed value, safe to read at any time, including before
+        start() -- it never depends on the worker process being alive.
         """
         return self._layout.fft_size

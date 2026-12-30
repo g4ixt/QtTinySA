@@ -24,7 +24,7 @@ import pyqtgraph
 
 from modules.utility import Calc, resource_path
 
-logging.basicConfig(format="%(message)s", level=logging.INFO)
+logger = logging.getLogger(__name__)
 
 # From https://github.com/Hagtronics/tinySA-Ultra-Phase-Noise
 SHAPE_FACTOR = {200: 3.6, 1000: -0.6, 3000: -0.53, 10000: 0, 30000: 0, 100000: 0,
