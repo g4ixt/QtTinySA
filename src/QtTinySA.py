@@ -1294,6 +1294,7 @@ class Analyser(QtCore.QObject):
         stopF = self.ui.stop_freq.value() * 1e6
         self.full_startF = startF                   # <-- NEW: record before any offset/reversal
         self.full_stopF = stopF                     # <-- NEW
+        
         split = self.ui.split_scan.isChecked()
         maxF = self.dialogs.settings.ui.maxFreqBox.value() * 1e6
         interval = self.dialogs.settings.ui.intervalBox.value()
@@ -2448,7 +2449,7 @@ def main():
         app = QApplication([])
     app.setStyle("Fusion")
     app.setApplicationName('QtTinySA')
-    app.setApplicationVersion(' v2.1._31_12')
+    app.setApplicationVersion(' v2.1.31_12_sdrp')
     logger.info(f'{app.applicationName()} {app.applicationVersion()}')
 
     # pyqtgraph custom exporters

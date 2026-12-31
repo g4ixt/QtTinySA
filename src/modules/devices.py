@@ -44,7 +44,8 @@ SERIAL_HW = {(0x0483, 0x5740): 'tinySA',
 SOAPY_HW = {(0x0bda, 0x2838): 'RTL-SDR',
             (0x1d50, 0x6108): 'LimeSDR-USB',
             (0x0403, 0x601f): 'LimeSDR-Mini',
-            (0x1d50, 0x6089): 'HackRF-One'}
+            (0x1d50, 0x6089): 'HackRF-One',
+            (0x1df7, 0x3030): 'RSPdx'}
 
 
 class USBdevice(QObject):
@@ -207,6 +208,8 @@ class USBdevice(QObject):
         if description in ['hackrf']:
                 sa = SoapySDRDevice(port.device, description, driver, self.dev_sigs)    
         if description in ['rtlsdr']:
+                sa = SoapySDRDevice(port.device, description, driver, self.dev_sigs)
+        if description in ['sdrplay']:
                 sa = SoapySDRDevice(port.device, description, driver, self.dev_sigs)
 
         if sa is not None:
@@ -1067,7 +1070,11 @@ class SoapySDRDevice(QObject):
             
         if self.driver == "rtlsdr":
             self._set_rtl(sdr_settings)
-         
+       
+        if self.driver == "sdrplay":
+            self._set_SDRplay(sdr_settings)            
+       
+        
     def _set_lime(self, sdr_settings):
         self.sdr.set_iq_balance_mode(sdr_settings.get("lime_iq_balance"))
         self.sdr.set_antenna(sdr_settings.get("lime_rx_ant"))
@@ -1145,48 +1152,30 @@ class SoapySDRDevice(QObject):
         self.sdr.set_rx_gain(sdr_settings.get("rtl_gain"))
 
     def _set_SDRplay(self, sdr_settings):
-        '''
-        SoapySDR Support
-    
-        IQ Balance
         
-        The driver defaults to true via the iqcorr_ctrl parameter. It can be manually toggled via hardware arguments:
-        iqcorr_ctrl=true
+        self.sdr.set_iq_balance_mode(sdr_settings.get("sdrp_iq_balance"))
+        self.sdr.set_antenna(sdr_settings.get("sdrp_rx_ant"))
+
+        self.sdr.set_rx_gain(sdr_settings.get("sdrp_rf_gain"), stage="RFGR")  
+        self.sdr.set_rx_gain(sdr_settings.get("sdrp_if_gain"), stage="IFGR")
+
         
-        DC Removal
+        dc = sdr_settings.get("sdrp_dc")
+        if dc == "Hardware":
+            self.sdr.set_dc_offset_removal(mode="hardware")
+        elif dc == "Both":
+            self.sdr.set_dc_offset_removal(mode="both")
+        elif dc == "Software":
+            self.sdr.set_dc_offset_removal(mode="software")
+            
+        SDRP_PRESETS = [10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0.5, 0.25, 0.125, 0.0625]
+        self.sdr.set_preset_sample_rates(SDRP_PRESETS)
         
-        • The hardware structure handles DC offset removal natively via the standard SoapySDR corrections framework.
-        	• Control string: dc_offset_mode=true or via standard setDCOffsetMode() API commands
+        self.sdr.set_bandwidth(sdr_settings.get("sdrp_fir_bw"))
         
-        sdr.setDCOffsetMode(SOAPY_SDR_RX, 0, True)  # Enables DC removal mode
-    
-        RX Gain
+        '''To Do:
         
-        • The RSPdx exposes specific gain controls across its multi-stage design:
-            FGR (IF Gain Reduction): Adjusts the baseband gain stage (typically ranges from 20 to 59 dB).
-            FGR (RF Gain Reduction / LNA State): Selectable step-attenuation levels (ranges from 0 to 27 dB, mapping to
-            the specific LNA attenuation steps for the chosen frequency band).
-            fgain_sel: Numeric profile selection (0 to 27) that acts as an overall target state 
-        
-        sdr.setGain(SOAPY_SDR_RX, 0, "IFGR", 35.0)   # IF Gain Reduction stage
-        sdr.setGain(SOAPY_SDR_RX, 0, "RFGR", 12.0)   # RF (LNA) Gain Reduction
-        sdr.setGainMode(SOAPY_SDR_RX, 0, True)       # Turn on AGC
-        
-        FIR Selection
-        
-        • You cannot upload custom arbitrary FIR taps directly via SoapySDR, but you can select the analog filter
-          bandwidths natively supported by the RSPdx's internal chip.
-          electable bandwidth options using bandwidth= 0.2, 0.3, 0.6, 1.536, 5, 6, 7, and 8 MHz.
-        
-        # Select an anti-aliasing hardware filter bandwidth (in Hz)
-        sdr.setBandwidth(SOAPY_SDR_RX, 0, 200000.0)  # 200 kHz preset filter
-        sdr.setBandwidth(SOAPY_SDR_RX, 0, 8000000.0)  # 8 MHz preset filter
-        
-        
-        Antenna Switch	Yes	  antenna="Antenna A"	Selects physical inputs Antenna A, B, or C (HDR port).
         Bias-T	Yes	  biasT_ctrl=true	Provides 4.7V DC to power external LNAs on Antenna B.
-        
-        sdr.setAntenna(SOAPY_SDR_RX, 0, "Antenna C")  # Switches physical input to HDR port (Antenna C)
         sdr.writeSetting("biasT_ctrl", "true")         # Directs 4.7V DC down Antenna B path
     
         Hardware Notch Filters
@@ -1197,7 +1186,6 @@ class SoapySDRDevice(QObject):
         
         sdr.writeSetting("rfnotch_ctrl", "true")    # Engage AM/FM Broadcast Notch filter
         sdr.writeSetting("dabnotch_ctrl", "true")   # Engage DAB Band Notch filter'''
-
 
     def _set_arr(self, depth):
         # fetch the actual sweep and FFT parameters, which are calculated after setting RBW
