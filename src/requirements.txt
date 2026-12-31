@@ -1,6 +1,7 @@
 numpy
-Pillow
-platformdirs
-pyserial
-pyside6==6.11.0
-pyqtgraph
+platformdirs==4.10.0
+pyFFTW==0.15.1
+pyqtgraph==0.14.0
+pyserial==3.5
+PySide6==6.11.1
+pyusb==1.3.1
