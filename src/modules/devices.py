@@ -1234,6 +1234,11 @@ class SoapySDRDevice(QObject):
 
         maxl, minl, buffer = self._set_arr(depth)
         
+        ##################################################################
+        sdr_start, sdr_stop = self.sdr.output_frequency_range_hz
+        logger.info(f'sdr start = {sdr_start} sdr stop = {sdr_stop}')
+        ##################################################################
+        
         self.sdr.start()
         time.sleep(3)
         

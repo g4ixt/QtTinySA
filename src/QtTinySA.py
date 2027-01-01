@@ -109,6 +109,11 @@ class ApplicationController(QtCore.QObject):
         self._set_controls()
         self._create_analyser()
         self._set_timers()
+        
+        # full-sweep frequency span (Hz) for waterfall axis sync
+        self.initial_startF = None
+        self.initial_stopF = None     
+        
         self._setup_gui()
 
     @property
@@ -294,6 +299,9 @@ class ApplicationController(QtCore.QObject):
         self.ui.histogram.plotItem.invertY(True)
         self.ui.histogram.getPlotItem().hideAxis('bottom')
         self.ui.histogram.getPlotItem().hideAxis('left')
+        
+        # initial waterfall alignment (resize signals will keep it in sync afterwards)
+        QtCore.QTimer.singleShot(0, self._sync_waterfall)
 
         # Phase Noise widget settings
         self.dialogs.phasenoise.ui.plotWidget.setYRange(-120, -40)
@@ -322,6 +330,15 @@ class ApplicationController(QtCore.QObject):
         self.ui.wf_2D.clicked.connect(self.set_wf_format)
         self.ui.wf_on.clicked.connect(self._wf_on_clicked)
         self._wf_on_clicked(self.ui.wf_on.isChecked())
+        
+        # spectrum graph ViewBox: range changes (zoom / pan / setXRange) and resizes
+        vb = self.ui.graphWidget.getPlotItem().getViewBox()
+        vb.sigRangeChanged.connect(self._sync_waterfall)
+        vb.sigResized.connect(self._sync_waterfall)
+
+        # waterfall ViewBox: resizes (waterfall_size spinbox, window resize, layout change)
+        wvb = self.ui.waterfall.getPlotItem().getViewBox()
+        wvb.sigResized.connect(self._sync_waterfall)
 
         # hardware signals
         self.hardware.signals.progress.connect(self.time_path_indicator)
@@ -590,6 +607,32 @@ class ApplicationController(QtCore.QObject):
         else:
             self.set_wf_format()
             self.ui.wf_2D.setEnabled(True)
+
+    def _sync_waterfall(self, *args):
+        """Align the waterfall's ViewBox with the SpectrumGraph's ViewBox as it is zoomed or panned."""
+
+        if self.initial_startF is None or self.initial_stopF is None:
+            return
+        span = self.initial_stopF - self.initial_startF
+        if span <= 0:
+            return
+        
+        # left margin: match the spectrum graph's left axis width so the two plot areas start at the same x pixel.
+        left_axis = self.ui.graphWidget.getPlotItem().getAxis('left')
+        if left_axis is not None:
+            self.ui.waterfall.getPlotItem().setContentsMargins(left_axis.width(), 0, 0, 0)
+
+        # Fetch the spectrum graph's 'view box'
+        vb = self.ui.graphWidget.getPlotItem().getViewBox()
+        
+        # Fetch the vb viewRange: respects padding on the spectrum graph; plots align at any zoom, span or window size
+        shown_start, shown_stop = vb.viewRange()[0]
+
+        # set the waterfall x range, which is in pixel index 0..N-1, not frequencies
+        wf_points = Calc.graph_points
+        px_start = (shown_start - self.initial_startF) / span * (wf_points - 1)
+        px_stop  = (shown_stop  - self.initial_startF) / span * (wf_points - 1)
+        self.ui.waterfall.setXRange(px_start, px_stop, padding=0)
 
     def _wf_on_clicked(self, is_on):
         if is_on:
@@ -1137,9 +1180,9 @@ class Analyser(QtCore.QObject):
         # self.wf_data = np.ndarray(2)
         self.wf_data = np.full((50, Calc.graph_points), np.nan, dtype=np.float32)
         
-        # full-sweep frequency span (Hz) for waterfall axis sync
-        self.full_startF = None
-        self.full_stopF = None        
+        # # full-sweep frequency span (Hz) for waterfall axis sync
+        # self.full_startF = None
+        # self.full_stopF = None        
 
     def setGraphs(self):
         self.phaseNoise = PhaseNoiseGraph(self.dialogs.phasenoise.ui.plotWidget, np.ndarray, np.ndarray, 1)
@@ -1178,6 +1221,27 @@ class Analyser(QtCore.QObject):
            the spectrum trace(s) & recorder based on the port and device count.
            tuple 1 = (device, number of devices) tuple 2 = trace(s) to update
            If only 1 SA it updates all 4 traces. If 2 SAs: first=1&2, second=3&4; etc'''
+
+        if not split:
+            
+            # # For LNB / transverter mode, modify startF and stopF to suit LO freq
+            expected_start = freq[0]
+            expected_stop = freq[-1]
+            lo_freq = self.data.bandstype.freq
+            if lo_freq !=0 and lo_freq < self.ui.start_freq.value() * 1e6:
+                expected_start = freq[0] + lo_freq
+                expected_stop = freq[-1] + lo_freq
+            elif lo_freq !=0 and lo_freq > self.ui.start_freq.value() * 1e6:
+                expected_start = lo_freq - freq[0]
+                expected_stop = lo_freq - freq[-1]
+            
+            if self.parent().initial_startF != expected_start:
+                self.parent().initial_startF = expected_start
+                self.parent()._sync_waterfall()
+            if self.parent().initial_stopF != expected_stop:
+                self.parent().initial_stopF = expected_stop
+                self.parent()._sync_waterfall()
+
 
         # only route for enabled ports, which may be a subset of connected ports depending on gui checkboxes
         count = self.hardware.num_enabled
@@ -1238,10 +1302,7 @@ class Analyser(QtCore.QObject):
         # hide the playback time slider
         self.ui.vortex.hide()
         
-        self.set_gui_colours()
-
-        # initial waterfall alignment (resize signals will keep it in sync afterwards)
-        QtCore.QTimer.singleShot(0, self._sync_waterfall)        
+        self.set_gui_colours()      
 
     def setting_change(self):
         # update the database field values
@@ -1253,12 +1314,14 @@ class Analyser(QtCore.QObject):
             
     def split_scan(self, startF, stopF, points, split):
         '''splits the spectrum start/stop variables across multiple devices'''
+
         if not split or self.hardware.num_enabled == 1:
             for spectrum in self.spectra:
                 spectrum.startF = startF
                 spectrum.stopF = stopF
                 spectrum.points = points  # set points per spectrum = future potential for different vals
             return
+
         points = int(points/self.hardware.num_enabled)
         span = int((stopF - startF)/self.hardware.num_enabled)
         starts = {1: (startF, startF, startF, startF),
@@ -1290,10 +1353,11 @@ class Analyser(QtCore.QObject):
 
         # set sweep and device-specific control values
         self.setPoints()
-        startF = self.ui.start_freq.value() * 1e6  # GUI box freq are MHz
+        startF = self.ui.start_freq.value() * 1e6  # GUI displayed freq are MHz
         stopF = self.ui.stop_freq.value() * 1e6
-        self.full_startF = startF                   # <-- NEW: record before any offset/reversal
-        self.full_stopF = stopF                     # <-- NEW
+
+        self.parent().initial_startF = int(startF)
+        self.parent().initial_stopF = int(stopF)
         
         split = self.ui.split_scan.isChecked()
         maxF = self.dialogs.settings.ui.maxFreqBox.value() * 1e6
@@ -1302,7 +1366,9 @@ class Analyser(QtCore.QObject):
         attn = self.attn()
         lna = self.lna()
         spur = self.spur()
+
         self.setGraphFreq(startF, stopF)
+
         if self.hardware.num_enabled == 0:
             popUp(self.ui, 'No devices enabled', 'Ok', 'Critical')
             return
@@ -1322,6 +1388,7 @@ class Analyser(QtCore.QObject):
         # start device(s) scanning
         self.hardware.start(self.spectra, self.rbw, rbw_auto, self.depth,
                             maxF, interval, split, sdr_settings, loop=True)
+
         self.parent()._set_scan_button('Stop Scan')
 
     def set_gui_colours(self):
@@ -1410,42 +1477,6 @@ class Analyser(QtCore.QObject):
             self.limits.lowF.line.setValue((startF + span/20))
             self.limits.highF.line.setValue((stopF - span/20))
 
-    def _sync_waterfall(self, *args):
-        """Align the pyqtgraph waterfall's ViewBox with the SpectrumGraph's ViewBox.
-
-        Left margin: match the spectrum graph's left axis width so the two
-        plot areas start at the same x pixel.
-
-        X-range: the waterfall's x axis is pixel index 0..N-1.  Convert the
-        spectrum graph's currently visible frequency range to the matching
-        pixel-index range and apply it.  Using viewRange() means padding on
-        the spectrum graph is honoured — the two plots stay aligned at any
-        zoom, span, or window size.
-        """
-        # left margin ---
-        left_axis = self.ui.graphWidget.getPlotItem().getAxis('left')
-        if left_axis is not None:
-            self.ui.waterfall.getPlotItem().setContentsMargins(left_axis.width(), 0, 0, 0)
-
-        # x-range ---
-        if self.full_startF is None or self.full_stopF is None:
-            return
-        span = self.full_stopF - self.full_startF
-        if span <= 0:
-            return
-
-        wf_points = np.shape(self.wf_data)[1]
-        if wf_points <= 1:
-            return
-
-        vb = self.ui.graphWidget.getPlotItem().getViewBox()
-        shown_start, shown_stop = vb.viewRange()[0]
-
-        px_start = (shown_start - self.full_startF) / span * (wf_points - 1)
-        px_stop  = (shown_stop  - self.full_startF) / span * (wf_points - 1)
-
-        self.ui.waterfall.setXRange(px_start, px_stop, padding=0)
-
     def setToMarker(self):
         mkr_freq = self.s0.trace.m0.line.value()
         with QSignalBlocker(self.ui.centre_freq):
@@ -1453,7 +1484,7 @@ class Analyser(QtCore.QObject):
         self.setCentreFreq()
 
     def freqOffset(self, startF, stopF):
-        ''''for mixers or LNBs external to TinySA.  Returns a tuple (startF, stopF)'''
+        ''''for mixers or LNBs external to TinySA.  Returns a tuple (startF, stopF) for the actual sweep'''
         spanF = stopF - startF
         loF = self.data.bandstype.freq
         logger.debug(f'LO freq = {loF} startF = {startF} stopF = {stopF}')
@@ -2148,15 +2179,6 @@ class Analyser(QtCore.QObject):
         self.ui.dev2.stateChanged.connect(lambda: self.hardware.toggle_dev_state(2, self.ui.dev2.isChecked()))
         self.ui.dev3.stateChanged.connect(lambda: self.hardware.toggle_dev_state(3, self.ui.dev3.isChecked()))
 
-        # spectrum graph ViewBox: range changes (zoom / pan / setXRange) and resizes
-        vb = self.ui.graphWidget.getPlotItem().getViewBox()
-        vb.sigRangeChanged.connect(self._sync_waterfall)
-        vb.sigResized.connect(self._sync_waterfall)
-
-        # waterfall ViewBox: resizes (waterfall_size spinbox, window resize, layout change)
-        wvb = self.ui.waterfall.getPlotItem().getViewBox()
-        wvb.sigResized.connect(self._sync_waterfall)
-
         # spectrum frequency span zoomed
         self.ui.graphWidget.sigXRangeChanged.connect(self.span_zoomed)
 
@@ -2449,7 +2471,7 @@ def main():
         app = QApplication([])
     app.setStyle("Fusion")
     app.setApplicationName('QtTinySA')
-    app.setApplicationVersion(' v2.1.31_12_sdrp')
+    app.setApplicationVersion(' v2.1_01_01')
     logger.info(f'{app.applicationName()} {app.applicationVersion()}')
 
     # pyqtgraph custom exporters
