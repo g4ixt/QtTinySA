@@ -789,7 +789,7 @@ class Tiny(QObject):
         self.fifo.put(command)
 
     def setRBW(self, rbw):
-        logger.info(f'devices: setRBW input value = {rbw}')
+        logger.debug(f'devices: setRBW input value = {rbw}')
         command = f'rbw {float(rbw / 1000)}\r'
         self.fifo.put(command)
 

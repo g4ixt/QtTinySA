@@ -110,9 +110,9 @@ class ApplicationController(QtCore.QObject):
         self._create_analyser()
         self._set_timers()
         
-        # full-sweep frequency span (Hz) for waterfall axis sync
-        self.initial_startF = None
-        self.initial_stopF = None     
+        # reference start and stop frequencies for waterfall axis sync
+        self.reference_startF = None
+        self.reference_stopF = None     
         
         self._setup_gui()
 
@@ -301,7 +301,7 @@ class ApplicationController(QtCore.QObject):
         self.ui.histogram.getPlotItem().hideAxis('left')
         
         # initial waterfall alignment (resize signals will keep it in sync afterwards)
-        QtCore.QTimer.singleShot(0, self._sync_waterfall)
+        QtCore.QTimer.singleShot(0, self.sync_waterfall)
 
         # Phase Noise widget settings
         self.dialogs.phasenoise.ui.plotWidget.setYRange(-120, -40)
@@ -333,12 +333,12 @@ class ApplicationController(QtCore.QObject):
         
         # spectrum graph ViewBox: range changes (zoom / pan / setXRange) and resizes
         vb = self.ui.graphWidget.getPlotItem().getViewBox()
-        vb.sigRangeChanged.connect(self._sync_waterfall)
-        vb.sigResized.connect(self._sync_waterfall)
+        vb.sigRangeChanged.connect(self.sync_waterfall)
+        vb.sigResized.connect(self.sync_waterfall)
 
         # waterfall ViewBox: resizes (waterfall_size spinbox, window resize, layout change)
         wvb = self.ui.waterfall.getPlotItem().getViewBox()
-        wvb.sigResized.connect(self._sync_waterfall)
+        wvb.sigResized.connect(self.sync_waterfall)
 
         # hardware signals
         self.hardware.signals.progress.connect(self.time_path_indicator)
@@ -608,12 +608,33 @@ class ApplicationController(QtCore.QObject):
             self.set_wf_format()
             self.ui.wf_2D.setEnabled(True)
 
-    def _sync_waterfall(self, *args):
+    def align_sdr_wf_ref_freqs(self, expected_start, expected_stop):
+        '''SDRs may have slight offsets in start and stop freqs due to FFT optimisation'''
+        if self.reference_startF == expected_start and self.reference_stopF == expected_stop:
+            return
+        
+        # If LNB / transverter mode, modify expected freqs to suit LO freq
+        lo_freq = self.data.bandstype.freq
+        if lo_freq !=0 and lo_freq < self.ui.start_freq.value() * 1e6:
+            expected_start = expected_start + lo_freq
+            expected_stop = expected_stop + lo_freq
+        elif lo_freq !=0 and lo_freq > self.ui.start_freq.value() * 1e6:
+            expected_start = lo_freq - expected_start
+            expected_stop = lo_freq - expected_stop
+        
+        if self.reference_startF != expected_start:
+            self.reference_startF = expected_start
+        if self.reference_stopF != expected_stop:
+            self.reference_stopF = expected_stop
+        
+        self.sync_waterfall()
+
+    def sync_waterfall(self, *args):
         """Align the waterfall's ViewBox with the SpectrumGraph's ViewBox as it is zoomed or panned."""
 
-        if self.initial_startF is None or self.initial_stopF is None:
+        if self.reference_startF is None or self.reference_stopF is None:
             return
-        span = self.initial_stopF - self.initial_startF
+        span = self.reference_stopF - self.reference_startF
         if span <= 0:
             return
         
@@ -630,8 +651,8 @@ class ApplicationController(QtCore.QObject):
 
         # set the waterfall x range, which is in pixel index 0..N-1, not frequencies
         wf_points = Calc.graph_points
-        px_start = (shown_start - self.initial_startF) / span * (wf_points - 1)
-        px_stop  = (shown_stop  - self.initial_startF) / span * (wf_points - 1)
+        px_start = (shown_start - self.reference_startF) / span * (wf_points - 1)
+        px_stop  = (shown_stop  - self.reference_startF) / span * (wf_points - 1)
         self.ui.waterfall.setXRange(px_start, px_stop, padding=0)
 
     def _wf_on_clicked(self, is_on):
@@ -1223,24 +1244,25 @@ class Analyser(QtCore.QObject):
            If only 1 SA it updates all 4 traces. If 2 SAs: first=1&2, second=3&4; etc'''
 
         if not split:
+            self.parent().align_sdr_wf_ref_freqs(freq[0], freq[-1])
             
-            # # For LNB / transverter mode, modify startF and stopF to suit LO freq
-            expected_start = freq[0]
-            expected_stop = freq[-1]
-            lo_freq = self.data.bandstype.freq
-            if lo_freq !=0 and lo_freq < self.ui.start_freq.value() * 1e6:
-                expected_start = freq[0] + lo_freq
-                expected_stop = freq[-1] + lo_freq
-            elif lo_freq !=0 and lo_freq > self.ui.start_freq.value() * 1e6:
-                expected_start = lo_freq - freq[0]
-                expected_stop = lo_freq - freq[-1]
+            # # # For LNB / transverter mode, modify startF and stopF to suit LO freq
+            # expected_start = freq[0]
+            # expected_stop = freq[-1]
+            # lo_freq = self.data.bandstype.freq
+            # if lo_freq !=0 and lo_freq < self.ui.start_freq.value() * 1e6:
+            #     expected_start = freq[0] + lo_freq
+            #     expected_stop = freq[-1] + lo_freq
+            # elif lo_freq !=0 and lo_freq > self.ui.start_freq.value() * 1e6:
+            #     expected_start = lo_freq - freq[0]
+            #     expected_stop = lo_freq - freq[-1]
             
-            if self.parent().initial_startF != expected_start:
-                self.parent().initial_startF = expected_start
-                self.parent()._sync_waterfall()
-            if self.parent().initial_stopF != expected_stop:
-                self.parent().initial_stopF = expected_stop
-                self.parent()._sync_waterfall()
+            # if self.parent().reference_startF != expected_start:
+            #     self.parent().reference_startF = expected_start
+            #     self.parent().sync_waterfall()
+            # if self.parent().reference_stopF != expected_stop:
+            #     self.parent().reference_stopF = expected_stop
+            #     self.parent().sync_waterfall()
 
 
         # only route for enabled ports, which may be a subset of connected ports depending on gui checkboxes
@@ -1356,8 +1378,8 @@ class Analyser(QtCore.QObject):
         startF = self.ui.start_freq.value() * 1e6  # GUI displayed freq are MHz
         stopF = self.ui.stop_freq.value() * 1e6
 
-        self.parent().initial_startF = int(startF)
-        self.parent().initial_stopF = int(stopF)
+        self.parent().reference_startF = int(startF)
+        self.parent().reference_stopF = int(stopF)
         
         split = self.ui.split_scan.isChecked()
         maxF = self.dialogs.settings.ui.maxFreqBox.value() * 1e6
@@ -2471,7 +2493,7 @@ def main():
         app = QApplication([])
     app.setStyle("Fusion")
     app.setApplicationName('QtTinySA')
-    app.setApplicationVersion(' v2.1_01_01')
+    app.setApplicationVersion(' v2.1_02_01')
     logger.info(f'{app.applicationName()} {app.applicationVersion()}')
 
     # pyqtgraph custom exporters
